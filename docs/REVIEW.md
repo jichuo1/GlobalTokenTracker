@@ -2478,3 +2478,28 @@
 - **未升级（阻塞，有实证）**：windows 家族 `windows-reactor/windows-canvas/windows-composition 0.100 → 0.101`、`windows 0.62 → 0.101`、`windows-sys 0.60 → 0.101`。实测：上游 0.101 的 `windows-canvas` **移除了 `TextFormat`/`TextAlignment`/`ParagraphAlignment`/`WordWrapping`**（UI 侧 34 处调用），且重做 vendor 会**丢掉我们的两个补丁**（canvas 共享 GPU device、reactor 的 Border 滚轮事件与下拉菜单方向）以及两份 `PATCH.md`；滚轮补丁依赖手写的 vtable 槽位顺序，需针对 0.101 重新推导（带内存安全风险）。因此本次保持 0.100 并保留 vendored 补丁，另行立项。
 - **实测验证**：`cargo fmt --all -- --check` 0 差异；`cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0；`cargo test --workspace --locked --no-fail-fast`：ui `43 passed`、core `147 passed / 12 failed`（12 项 `peer::tests::*` 为本机 external interface 禁用的既存环境性失败，HEAD 干净 worktree 复跑一致）、cli `3+6`、ffi `1`、setup `5`。新依赖下隔离实例冒烟：历史页 KPI/控制条/卡片渲染正常。
 - **边界**：未触碰本机正式账本；未改 `vendor/`；windows 0.101 的迁移（canvas 文本 API + 补丁重放 + 全部画布视觉回归）留作后续任务。
+## S200 windows 家族 0.101 迁移完成（2026-12-27）
+
+- **动机**：S199 因上游 0.101 的文本 API 移除与 vendor 补丁重放风险而暂缓；用户要求继续完成迁移并推送。
+- **依赖与 vendor**：
+  - `windows 0.101`、`windows-sys 0.101`（core 与 ui）、`windows-canvas 0.101`、`windows-composition 0.101`（`reactor` 栈）、`windows-reactor =0.101.0`（vendored），新增 `windows-text 0.101`。
+  - `vendor/windows-reactor` 换为上游 0.101 原文并重放两处补丁（Border 滚轮事件、DropDownButton 菜单方向），`PATCH.md` 按 0.101 的文件结构重写；`vendor/windows-canvas` 整体删除 —— 0.101 公开了 `Canvas::device_factory`，共享 GPU 设备改由应用侧新增的 `crates/ui/src/gpu_device.rs` 提供（缓存 + 1×1 渲染目标探测设备丢失后整体替换），原 canvas 补丁不再需要。
+- **应用侧迁移**：
+  1. **文本**：`windows-canvas` 0.101 不再公开 `TextFormat`/`TextLayout`/`TextAlignment`/`ParagraphAlignment`/`WordWrapping`，全部改用 `windows-text`；`TextFormat::new` 与 `TextLayout::new` 不再返回 `Result`（去掉 `?` 与 `map`/`unwrap_or` 链），`new_bold` 改为 `with_weight(FontWeight::BOLD)`。
+  2. **画布**：6 处构造点改用 `gpu_device::shared_canvas` / `shared_animated_canvas`。
+  3. **构建器**：0.100 的终结方法（`content`/`slot`）返回 `View`，0.101 返回 `Self`，约 220 处补 `.into()`（其中 212 处由 rustc JSON 建议驱动，其余为 if/else 分支与数组元素手工补齐）；`IntoViews` 只接受 `()`/`[View; N]`/`Vec<View>`/元组，原「构建器数组」逐元素转换。
+  4. **槽位 API 移除**：`SelectorBar::collection_slot(SelectorBarSlot::Items, ..)` → `keyed_items(..)`（10 处）；`ToggleSwitch::slots([SlotView..])` → `on_content`/`off_content`（2 处）；`Viewbox::slot(ViewboxSlot::Child, ..)` → `content(..)`（2 处）。
+  5. **事件负载**：`on_text_changed` / `on_selected_text_changed` 由 `String` / `Option<String>` 改为 `Rc<str>` / `Option<Rc<str>>`（19 处：9 处文本输入 + 10 处 SelectorBar 选择）；`CheckBox`/`ToggleButton::on_is_checked_changed` 与 `RadioButton::on_checked` 由 `bool` 改为 `Option<bool>`（6 处，三态取 `unwrap_or(false)`）；`Menu::new` 的 `on_click` 由 `String` 改为 `Key`（经 `Key::as_str`）。
+  6. **被移除或改签名的 API**：`ExitTransition`/`exit_transition`（2 处）、`WindowBackdrop` → `SystemBackdrop`、`ComponentContext::window().request_close()` → `close_window()`、`TextBox::on_lost_focus`（改为外包 `Border` 接冒泡的 `LostFocus`，2 处）、`ContentDialog: Into<View>`（改为 `ContentDialogExt::content_dialog` 挂到宿主 `Grid`，2 处）、`SpriteVisual::as_raw()` → `Visual::host_visual()`、`Border::scale(f64)` → `scale(x, y)`、`text(..)` 由 `Into<String>` 改为 `AsRef<str>`（连带 `secondary` 签名）、尺寸属性不再接受 `Option`（1 处改条件构建）、`GridLength::Pixel` 由元组变体改为关联函数（单测断言由 `matches!` 改 `assert_eq!`，`84.0 × 2.0` 精确等于 `168.0`）；`LocalSender::send` 新增 `#[must_use]`（2 处 `let _ =`）。
+- **取舍**：
+  - 退出过渡（节点菜单与浮层面板移除时的 120ms 淡出）**未补回**：0.101 上游没有 `ExitTransition` 或等价主题过渡，自行实现会引入新的动画栈风险；记为已知行为变化。
+  - 文本框「失焦提交」改用外层 `Border` 的冒泡 `LostFocus`（0.101 的 `TextBox` 不再带焦点事件），实测字段排布与提交行为不变。
+  - 每个视图只能挂一个 `ContentDialog`，故关闭确认与忘记设备两个对话框各挂一个空 `Grid` 宿主，保持「随根视图挂载」的语义。
+  - 下拉方向仍需 vendor 补丁：0.101 的声明式 `Menu` 没有 placement 选项，只有 `transient_menu.rs` 已内置 `BottomEdgeAlignedLeft`。
+- **回归与审计**：
+  - 编译器报错 281 → 0。`.into()` 批量改写后**重建改写前状态逐文件比对**，确认零语句丢失；同一比对查出更早一步的行号补丁误删了环形画布的 `ctx.clear(card_bg)`（编译器以 `unused variable` 告警暴露），已补回并在视觉验收中确认环形与卡片底色一致。
+  - 视觉回归（隔离数据目录 + 并行实例）发现**下拉菜单向上弹出的回归** —— 0.101 上游只在 `transient_menu.rs` 设了 `BottomEdgeAlignedLeft`，声明式挂载路径仍取 `FlyoutBase` 默认 `Top`；已重放补丁并复测为向下、左对齐。
+- **实测验证**：
+  - `cargo fmt --all -- --check` exit 0；`cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0（仅 2 条既存 manifest 告警）；`cargo test --workspace --locked --no-fail-fast`：ui `43 passed`、core `147 passed / 12 failed / 4 ignored`、cli `3+6`、ffi `1`、setup `5` —— 12 项 `peer::tests::*` 仍为本机 external interface 禁用（`external_interface_disabled`）导致的既存环境性失败。
+  - 隔离实例逐项验收：导航 10 项与调度子页签渲染正常并以真实鼠标事件验证选中切换（总览/历史/调度）、趋势/热力/环形/时钟盘/调度画布、调度画布滚轮缩放 `100% → 140%`（vendored 滚轮补丁）、文本框输入与失焦提交、关闭对话框（挂载、复选框、取消后关闭）、历史页全部范围 + 智能归并（原始 `110` 种写法 → 归并 `94`，11 组）、牌堆渲染与点击展开（3 种写法、布局零跳变）、分页 `第 1 / 8 页 · 共 94 张`。忘记设备对话框需已配对设备，本次未触发（与关闭对话框同一挂载机制）。
+- **边界**：未写入本机正式账本；用户正在运行的实例未被动；`vendor/windows-canvas` 随本次删除；退出过渡淡出为已知行为变化。
