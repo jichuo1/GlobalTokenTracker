@@ -114,8 +114,8 @@ pub fn speed_page(
         )))
         .collect();
     let range = SelectorBar::new()
-        .on_selected_text_changed(ctx.callback(|v: Option<String>| {
-            let v = v.unwrap_or_default();
+        .on_selected_text_changed(ctx.callback(|v: Option<Rc<str>>| {
+            let v = v.map(|v| v.to_string()).unwrap_or_default();
             if v == tr("自定义") {
                 return Msg::PickCustomRange;
             }
@@ -127,15 +127,16 @@ pub fn speed_page(
                     .unwrap_or_default(),
             )
         }))
-        .collection_slot(SelectorBarSlot::Items, range_items);
+        .keyed_items(range_items);
     let mut blocks = vec![header(
         theme,
         t!("速度"),
         vec![
-            range,
+            range.into(),
             Button::new()
                 .on_click(ctx.callback(|_| Msg::Rescan))
-                .content(t!("刷新")),
+                .content(t!("刷新"))
+                .into(),
         ],
     )];
     if let Range::Custom { start_ms, end_ms } = s.vm.range {
@@ -205,28 +206,25 @@ pub fn speed_page(
     ];
     blocks.push(reflow_grid(theme, summary, args.cols.min(3)));
     let groups = SelectorBar::new()
-        .on_selected_text_changed(ctx.callback(|value: Option<String>| {
+        .on_selected_text_changed(ctx.callback(|value: Option<Rc<str>>| {
             Msg::SpeedGroup(value.as_deref() == Some(tr("按工具")))
         }))
-        .collection_slot(
-            SelectorBarSlot::Items,
-            [
-                KeyedView::new(
-                    "model",
-                    SelectorBarItem::new()
-                        .text(t!("按模型"))
-                        .is_selected(!args.by_app),
-                ),
-                KeyedView::new(
-                    "app",
-                    SelectorBarItem::new()
-                        .text(t!("按工具"))
-                        .is_selected(args.by_app),
-                ),
-            ],
-        );
+        .keyed_items([
+            KeyedView::new(
+                "model",
+                SelectorBarItem::new()
+                    .text(t!("按模型"))
+                    .is_selected(!args.by_app),
+            ),
+            KeyedView::new(
+                "app",
+                SelectorBarItem::new()
+                    .text(t!("按工具"))
+                    .is_selected(args.by_app),
+            ),
+        ]);
     let metrics = SelectorBar::new()
-        .on_selected_text_changed(ctx.callback(|value: Option<String>| {
+        .on_selected_text_changed(ctx.callback(|value: Option<Rc<str>>| {
             Msg::SpeedMetric(
                 SpeedMetric::ALL
                     .into_iter()
@@ -234,8 +232,7 @@ pub fn speed_page(
                     .unwrap_or_default(),
             )
         }))
-        .collection_slot(
-            SelectorBarSlot::Items,
+        .keyed_items(
             SpeedMetric::ALL
                 .into_iter()
                 .map(|metric| {
@@ -284,7 +281,7 @@ pub fn speed_page(
         vstack(
             6.0,
             vec![
-                switchers,
+                switchers.into(),
                 TextBlock::new()
                     .text(notes)
                     .font_size(theme.label_size)
@@ -340,7 +337,8 @@ pub fn speed_page(
                                         .content(t!("下一页")),
                                 )),
                         ),
-                )),
+                ))
+                .into(),
         );
     }
     let mut items = Vec::new();
@@ -415,7 +413,7 @@ pub fn speed_page(
                 vstack(
                     12.0,
                     vec![
-                        header,
+                        header.into(),
                         ProgressBar::new()
                             .minimum(0.0)
                             .maximum(100.0)

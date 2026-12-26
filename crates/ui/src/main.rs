@@ -13,6 +13,7 @@ mod config;
 mod devices;
 mod edge_route;
 mod fonts;
+mod gpu_device;
 mod gpu_slide;
 mod heat;
 mod i18n;
@@ -37,8 +38,10 @@ use globaltokentracker_core::viewmodel::{Range, day_start_ms};
 use globaltokentracker_core::{Cube, Engine, OverviewVm, Store};
 use gpu_slide::{Flight, LayerHost, MAX_SLIDE, Phase, Slide};
 use i18n::tr;
+use pages::keyed;
 use pages::*;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use theme::Theme;
 use updater::UpdateState;
@@ -2563,7 +2566,7 @@ impl Component for Shell {
         context.window_title("GlobalTokenTracker");
         context.window_visuals(
             WindowVisuals::new()
-                .backdrop(WindowBackdrop::Mica)
+                .backdrop(SystemBackdrop::Mica)
                 .client_size(1180.0, 780.0)
                 .theme(match self.config.window_theme.as_str() {
                     "light" => WindowTheme::Light,
@@ -2626,7 +2629,8 @@ impl Component for Shell {
         let content: View = Grid::new()
             .rows([GridLength::STAR])
             .grid_row(2)
-            .keyed_children(layers);
+            .keyed_children(layers)
+            .into();
 
         let item = |label: &'static str, page: Page| {
             SelectorBarItem::new()
@@ -2636,25 +2640,24 @@ impl Component for Shell {
         // Navigation lives in its own client row below the native caption
         // area. Pointer gestures here must never drag or maximize the window.
         let nav = SelectorBar::new()
-            .on_selected_text_changed(context.callback(Msg::Nav))
+            .on_selected_text_changed(
+                context.callback(|t: Option<Rc<str>>| Msg::Nav(t.map(|t| t.to_string()))),
+            )
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
             .grid_row(1)
-            .collection_slot(
-                SelectorBarSlot::Items,
-                [
-                    KeyedView::new("overview", item(t!("总览"), Page::Overview)),
-                    KeyedView::new("speed", item(t!("速度"), Page::Speed)),
-                    KeyedView::new("detail", item(t!("明细"), Page::Detail)),
-                    KeyedView::new("history", item(t!("历史"), Page::History)),
-                    KeyedView::new("quota", item(t!("配额"), Page::Quota)),
-                    KeyedView::new("devices", item(t!("设备"), Page::Devices)),
-                    KeyedView::new("sources", item(t!("数据源"), Page::Sources)),
-                    KeyedView::new("scheduling", item(t!("调度"), Page::Scheduling)),
-                    KeyedView::new("prices", item(t!("价格"), Page::Prices)),
-                    KeyedView::new("settings", item(t!("设置"), Page::Settings)),
-                ],
-            );
+            .keyed_items([
+                KeyedView::new("overview", item(t!("总览"), Page::Overview)),
+                KeyedView::new("speed", item(t!("速度"), Page::Speed)),
+                KeyedView::new("detail", item(t!("明细"), Page::Detail)),
+                KeyedView::new("history", item(t!("历史"), Page::History)),
+                KeyedView::new("quota", item(t!("配额"), Page::Quota)),
+                KeyedView::new("devices", item(t!("设备"), Page::Devices)),
+                KeyedView::new("sources", item(t!("数据源"), Page::Sources)),
+                KeyedView::new("scheduling", item(t!("调度"), Page::Scheduling)),
+                KeyedView::new("prices", item(t!("价格"), Page::Prices)),
+                KeyedView::new("settings", item(t!("设置"), Page::Settings)),
+            ]);
         // The top strip is reserved for branding, native window controls and
         // window dragging. Page navigation is outside this entire strip.
         let brand = StackPanel::new()
@@ -2742,26 +2745,31 @@ impl Component for Shell {
         dlg_rows.push(
             CheckBox::new()
                 .is_checked(self.close_remember)
-                .on_is_checked_changed(context.callback(Msg::CloseRemember))
+                .on_is_checked_changed(
+                    context.callback(|v: Option<bool>| Msg::CloseRemember(v.unwrap_or(false))),
+                )
                 .content(
                     TextBlock::new()
                         .text(tr("记住我的选择"))
                         .font_size(theme.body_size),
+                )
+                .into(),
+        );
+        let close_dialog: View = Grid::new().content_dialog(
+            ContentDialog::new()
+                .is_open(self.close_prompt)
+                .title(tr("关闭 GlobalTokenTracker"))
+                .primary_button_text(tr("彻底退出"))
+                .secondary_button_text(tr("隐藏到托盘"))
+                .is_secondary_button_enabled(self.tray.is_some())
+                .close_button_text(tr("取消"))
+                .on_closed(context.callback(Msg::CloseDialogResult))
+                .content(
+                    StackPanel::new()
+                        .spacing(12.0)
+                        .keyed_children(keyed(dlg_rows)),
                 ),
         );
-        let close_dialog: View = ContentDialog::new()
-            .is_open(self.close_prompt)
-            .title(tr("关闭 GlobalTokenTracker"))
-            .primary_button_text(tr("彻底退出"))
-            .secondary_button_text(tr("隐藏到托盘"))
-            .is_secondary_button_enabled(self.tray.is_some())
-            .close_button_text(tr("取消"))
-            .on_closed(context.callback(Msg::CloseDialogResult))
-            .content(
-                StackPanel::new()
-                    .spacing(12.0)
-                    .keyed_children(keyed(dlg_rows)),
-            );
         // "pagehost" stays mounted across navs — the exit slide is driven by
         // the "leave" layer above, so this frame needs no transition chrome.
         // Root must be a Grid: a vertical StackPanel offers children infinite
@@ -2835,6 +2843,7 @@ impl Component for Shell {
             .unwrap_or_default();
         root.push(KeyedView::new(
             "forgetdlg",
+            Grid::new().content_dialog(
             ContentDialog::new()
                 .is_open(self.forget_target.is_some())
                 .title(tf!("忘记“{}”？", forget_name))
@@ -2849,6 +2858,7 @@ impl Component for Shell {
                         .font_size(theme.body_size)
                         .text_wrapping(windows_reactor::TextWrapping::Wrap),
                 ),
+            ),
         ));
         Grid::new()
             .rows([
@@ -2858,6 +2868,7 @@ impl Component for Shell {
                 GridLength::STAR,
             ])
             .keyed_children(root)
+            .into()
     }
 }
 
@@ -2892,7 +2903,7 @@ impl Shell {
     fn quit_now(&mut self, context: &ComponentContext<Self>) {
         self.watcher = None;
         close_hook::allow_next_close();
-        let _ = context.window().request_close();
+        let _ = context.close_window();
     }
 
     fn open_watcher(&mut self, context: &ComponentContext<Self>) {

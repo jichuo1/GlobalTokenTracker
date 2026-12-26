@@ -418,6 +418,7 @@ fn two_col(left: View, right: View) -> View {
     Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
         .keyed_children(keyed(vec![left, right]))
+        .into()
 }
 
 /// One `label → value` line: label left, value right, both on the card margin.
@@ -431,7 +432,8 @@ fn card_line(theme: &Theme, label: String, value: String) -> View {
     let right: View = Border::new()
         .grid_column(1)
         .vertical_alignment(VerticalAlignment::Center)
-        .content(dtext(theme, value, true));
+        .content(dtext(theme, value, true))
+        .into();
     two_col(left, right)
 }
 
@@ -475,12 +477,12 @@ fn card_face(theme: &Theme, r: &Row, sort: HistorySort, selected: bool, tips: bo
     }];
     if let Some(sub) = r.sub.as_deref() {
         let line = TextBlock::new()
-            .text(sub.to_string())
+            .text(sub)
             .font_size(theme.label_size)
             .foreground(theme.subtle)
             .text_trimming(TextTrimming::CharacterEllipsis);
         head.push(if tips {
-            line.tooltip(sub.to_string())
+            line.tooltip(sub)
         } else {
             View::from(line)
         });
@@ -497,7 +499,8 @@ fn card_face(theme: &Theme, r: &Row, sort: HistorySort, selected: bool, tips: bo
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(6.0)
-                .keyed_children(keyed(badges)),
+                .keyed_children(keyed(badges))
+                .into(),
         );
     }
     let corners: View = two_col(
@@ -517,12 +520,14 @@ fn card_face(theme: &Theme, r: &Row, sort: HistorySort, selected: bool, tips: bo
                 t!("占比").to_string(),
                 theme.accent,
                 theme.h2_size,
-            )),
+            ))
+            .into(),
     );
     // The corner already states the share; the bar only shows its shape.
     let share_bar: View = Border::new()
         .height(4.0)
-        .content(ProgressBar::new().value(share).maximum(100.0).minimum(0.0));
+        .content(ProgressBar::new().value(share).maximum(100.0).minimum(0.0))
+        .into();
     vstack(
         8.0,
         vec![
@@ -605,6 +610,7 @@ fn card_view(
     }
     // `content` returns the finished view, so it has to come last.
     card.content(card_face(theme, r, sort, selected, tips))
+        .into()
 }
 
 /// A merged card drawn as a deck: the front card with back cards peeking out
@@ -631,9 +637,10 @@ fn deck_view(theme: &Theme, front: View) -> View {
         Border::new()
             .horizontal_alignment(HorizontalAlignment::Left)
             .vertical_alignment(VerticalAlignment::Top)
-            .content(front),
+            .content(front)
+            .into(),
     );
-    Grid::new().keyed_children(keyed(layers))
+    Grid::new().keyed_children(keyed(layers)).into()
 }
 
 /// One spelling on the fanned face: name left, events right, plus the unpriced
@@ -681,8 +688,10 @@ fn variant_mini(theme: &Theme, v: &HistoryVariant, tips: bool) -> View {
                         .text(value)
                         .font_size(theme.label_size)
                         .foreground(if warn { theme.warn } else { theme.subtle }),
-                ),
+                )
+                .into(),
         ))
+        .into()
 }
 
 /// The fanned face of a deck: the row's spellings listed inside the card
@@ -709,8 +718,9 @@ fn fan_view(
         Border::new()
             .grid_column(1)
             .vertical_alignment(VerticalAlignment::Center)
-            .automation_name(t!("收起写法堆叠").to_string())
+            .automation_name(t!("收起写法堆叠"))
             .content(Button::new().content(t!("收起")))
+            .into()
     } else {
         Border::new().grid_column(1).into()
     };
@@ -748,6 +758,7 @@ fn fan_view(
         })
         .corner_radius(CornerRadius::uniform(theme.radius))
         .content(vstack(8.0, items))
+        .into()
 }
 
 /// A merged row's cell: both faces stay mounted and cross-fade, so opening or
@@ -773,23 +784,29 @@ fn deck_cell(
     // Windows' "Animation effects" off → swap without a transition.
     let animate = crate::edge_route::system_animations_enabled();
     let fade = std::time::Duration::from_millis(DECK_FADE_MS);
-    let mut fan_layer = Border::new()
-        .opacity(if open { 1.0 } else { 0.0 })
-        .scale(if open { 1.0 } else { DECK_FACE_SCALE });
-    let mut deck_layer = Border::new()
-        .opacity(if open { 0.0 } else { 1.0 })
-        .scale(if open { DECK_FACE_SCALE } else { 1.0 });
+    let mut fan_layer = Border::new().opacity(if open { 1.0 } else { 0.0 }).scale(
+        if open { 1.0 } else { DECK_FACE_SCALE },
+        if open { 1.0 } else { DECK_FACE_SCALE },
+    );
+    let mut deck_layer = Border::new().opacity(if open { 0.0 } else { 1.0 }).scale(
+        if open { DECK_FACE_SCALE } else { 1.0 },
+        if open { DECK_FACE_SCALE } else { 1.0 },
+    );
     if animate {
         fan_layer = fan_layer.opacity_transition(fade).scale_transition(fade);
         deck_layer = deck_layer.opacity_transition(fade).scale_transition(fade);
     }
     // The fanned face goes last so it owns the pointer while it is the visible
     // one — the hidden deck layer must not swallow its button or tooltips.
-    let fan_layer: View = fan_layer.content(fan_view(theme, r, variants, selected, open));
-    let deck_layer: View = deck_layer.content(deck_view(
-        theme,
-        card_view(theme, r, sort, selected, sender, false, !open),
-    ));
+    let fan_layer: View = fan_layer
+        .content(fan_view(theme, r, variants, selected, open))
+        .into();
+    let deck_layer: View = deck_layer
+        .content(deck_view(
+            theme,
+            card_view(theme, r, sort, selected, sender, false, !open),
+        ))
+        .into();
     Border::new()
         .width(CARD_W + DECK_STEP * DECK_LAYERS as f64)
         .height(CARD_H + DECK_STEP * DECK_LAYERS as f64)
@@ -798,6 +815,7 @@ fn deck_cell(
             sender.callback(move |_: PointerEventInfo| Msg::HistoryDeck(key.clone())),
         )
         .content(Grid::new().keyed_children(keyed(vec![deck_layer, fan_layer])))
+        .into()
 }
 
 /// Cards in fixed-width columns, the whole grid centred. Every cell is a deck
@@ -823,13 +841,15 @@ fn card_grid(theme: &Theme, cards: Vec<(String, View)>, cols: usize) -> View {
                         .height(cell_h)
                         .horizontal_alignment(HorizontalAlignment::Left)
                         .vertical_alignment(VerticalAlignment::Top)
-                        .content(v),
+                        .content(v)
+                        .into(),
                 ),
             )
         }));
     Border::new()
         .horizontal_alignment(HorizontalAlignment::Center)
         .content(grid)
+        .into()
 }
 
 /// Page controls under the deck: previous / next plus the position line.
@@ -845,7 +865,8 @@ fn pager(
         nav.push(
             Button::new()
                 .on_click(ctx.callback(move |_| Msg::HistoryPage(page - 1)))
-                .content(t!("← 上一页")),
+                .content(t!("← 上一页"))
+                .into(),
         );
     }
     nav.push(
@@ -860,7 +881,8 @@ fn pager(
         nav.push(
             Button::new()
                 .on_click(ctx.callback(move |_| Msg::HistoryPage(page + 1)))
-                .content(t!("下一页 →")),
+                .content(t!("下一页 →"))
+                .into(),
         );
     }
     StackPanel::new()
@@ -868,6 +890,7 @@ fn pager(
         .spacing(8.0)
         .horizontal_alignment(HorizontalAlignment::Center)
         .keyed_children(keyed(nav))
+        .into()
 }
 
 /// 1-DIP full-width ruler inside the table card: its surface metrics report the
@@ -884,7 +907,7 @@ fn history_ruler(ctx: &mut ViewContext<Shell>, ruler: &ElementRef<SwapChainPanel
                     let w = width.floor();
                     if w > 0.0 && w != last.get() {
                         last.set(w);
-                        let _ = on_width.call(w);
+                        on_width.call(w);
                     }
                 }
             });
@@ -943,7 +966,8 @@ fn variants_table(theme: &Theme, variants: &[HistoryVariant]) -> View {
             .padding(Thickness::xy(10.0, 6.0))
             .border_brush(theme.divider)
             .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
-            .content(head),
+            .content(head)
+            .into(),
     ];
     for (i, v) in variants.iter().enumerate() {
         let unpriced: View = if v.unpriced_events > 0 {
@@ -954,6 +978,7 @@ fn variants_table(theme: &Theme, variants: &[HistoryVariant]) -> View {
                     fmt::tokens_exact(v.unpriced_events),
                     w::BadgeTone::Warn,
                 ))
+                .into()
         } else {
             dtext(theme, "—".into(), true)
                 .foreground(theme.subtle)
@@ -988,7 +1013,8 @@ fn variants_table(theme: &Theme, variants: &[HistoryVariant]) -> View {
                 Grid::new()
                     .columns(cols.clone())
                     .keyed_children(keyed(cells)),
-            ),
+            )
+            .into(),
         );
     }
     vstack(0.0, rows)
@@ -1104,7 +1130,8 @@ fn detail_card(
         StackPanel::new()
             .orientation(Orientation::Horizontal)
             .spacing(8.0)
-            .keyed_children(keyed(title)),
+            .keyed_children(keyed(title))
+            .into(),
         subtle_text(
             theme,
             tf!(
@@ -1142,7 +1169,8 @@ fn detail_card(
                         ),
                     )
                 }),
-            ),
+            )
+            .into(),
     ];
     if hidden_by_filter {
         body.push(subtle_text(theme, t!("选中行不在当前页").to_string()));
@@ -1251,8 +1279,8 @@ pub fn history_page(
         }))
         .collect();
     let range = SelectorBar::new()
-        .on_selected_text_changed(ctx.callback(move |v: Option<String>| {
-            let v = v.unwrap_or_default();
+        .on_selected_text_changed(ctx.callback(move |v: Option<Rc<str>>| {
+            let v = v.map(|v| v.to_string()).unwrap_or_default();
             if v == tr("自定义") {
                 return Msg::SetRange(cur_range);
             }
@@ -1264,12 +1292,12 @@ pub fn history_page(
                     .unwrap_or_default(),
             )
         }))
-        .collection_slot(SelectorBarSlot::Items, range_items);
+        .keyed_items(range_items);
     let mut blocks: Vec<View> = vec![header(
         theme,
         t!("历史"),
         vec![
-            range,
+            range.into(),
             if args.scanning {
                 ProgressRing::new()
                     .is_indeterminate(true)
@@ -1403,7 +1431,7 @@ pub fn history_page(
 
     let current_dim = args.dim;
     let dims = SelectorBar::new()
-        .on_selected_text_changed(ctx.callback(move |v: Option<String>| {
+        .on_selected_text_changed(ctx.callback(move |v: Option<Rc<str>>| {
             // An unknown / cleared label keeps the current dimension rather
             // than teleporting the user somewhere else.
             Msg::HistoryDim(
@@ -1413,8 +1441,7 @@ pub fn history_page(
                     .unwrap_or(current_dim),
             )
         }))
-        .collection_slot(
-            SelectorBarSlot::Items,
+        .keyed_items(
             HistoryDim::ALL
                 .into_iter()
                 .map(|d| {
@@ -1428,9 +1455,9 @@ pub fn history_page(
                 .collect::<Vec<_>>(),
         );
     let search: View = TextBox::new()
-        .text(args.query.to_string())
+        .text(args.query)
         .placeholder_text(t!("搜索模型或来源名"))
-        .on_text_changed(ctx.callback(Msg::HistoryQuery))
+        .on_text_changed(ctx.callback(|v: Rc<str>| Msg::HistoryQuery(v.to_string())))
         .into();
     let merge_group: View = StackPanel::new()
         .orientation(Orientation::Horizontal)
@@ -1443,13 +1470,15 @@ pub fn history_page(
                 .into(),
             Border::new()
                 .vertical_alignment(VerticalAlignment::Center)
-                .automation_name(t!("智能归并").to_string())
+                .automation_name(t!("智能归并"))
                 .content(switch(
                     theme,
                     args.smart_merge,
                     ctx.callback(Msg::SetSmartMerge),
-                )),
-        ]);
+                ))
+                .into(),
+        ])
+        .into();
     let sort_items: Vec<KeyedView> = HistorySortKey::ALL
         .iter()
         // Cross rows carry no timestamps, so "最后活跃日" would silently sort
@@ -1466,16 +1495,17 @@ pub fn history_page(
         .collect();
     let cur_key = args.sort.key;
     let sort_bar: View = SelectorBar::new()
-        .on_selected_text_changed(ctx.callback(move |v: Option<String>| {
+        .on_selected_text_changed(ctx.callback(move |v: Option<Rc<str>>| {
             // An unknown / cleared label keeps the current key.
-            let v = v.unwrap_or_default();
+            let v = v.map(|v| v.to_string()).unwrap_or_default();
             let key = HistorySortKey::ALL
                 .into_iter()
                 .find(|k| tr(k.label()) == v)
                 .unwrap_or(cur_key);
             Msg::HistorySort(key)
         }))
-        .collection_slot(SelectorBarSlot::Items, sort_items);
+        .keyed_items(sort_items)
+        .into();
     // Re-picking the current chip does not fire SelectionChanged, so the
     // direction button is the flip affordance — hence its size and name.
     let sort_group: View = StackPanel::new()
@@ -1498,8 +1528,10 @@ pub fn history_page(
                     TextBlock::new()
                         .text(if args.sort.desc { "▾" } else { "▴" })
                         .font_size(theme.body_size),
-                ),
-        ]);
+                )
+                .into(),
+        ])
+        .into();
     let summary: View = TextBlock::new()
         .text(tf!("匹配 {} / {}", matched, total))
         .font_size(theme.label_size)
@@ -1524,20 +1556,25 @@ pub fn history_page(
                 .children([
                     Border::new()
                         .vertical_alignment(VerticalAlignment::Center)
-                        .content(dims),
+                        .content(dims)
+                        .into(),
                     Border::new()
                         .grid_column(1)
                         .vertical_alignment(VerticalAlignment::Center)
-                        .content(search),
+                        .content(search)
+                        .into(),
                     Border::new()
                         .grid_column(2)
                         .vertical_alignment(VerticalAlignment::Center)
-                        .content(merge_group),
+                        .content(merge_group)
+                        .into(),
                     Border::new()
                         .grid_column(3)
                         .vertical_alignment(VerticalAlignment::Center)
-                        .content(summary),
-                ]),
+                        .content(summary)
+                        .into(),
+                ])
+                .into(),
             sort_group,
         ],
     );
@@ -1627,7 +1664,8 @@ pub fn history_page(
                             ruler,
                             card_grid(theme, cards, card_cols(theme.gap, args.width)),
                         ],
-                    )),
+                    ))
+                    .into(),
                 pager(theme, page, pages, matched, ctx),
             ],
         )

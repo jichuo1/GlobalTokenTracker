@@ -63,7 +63,7 @@ pub fn slide_children(children: Vec<View>, slide: &Slide) -> Vec<View> {
             if i < MAX_SLIDE {
                 wrap = wrap.element_ref(&slide.hosts[i].r);
             }
-            wrap.keyed_children([KeyedView::new("c", v)])
+            wrap.keyed_children([KeyedView::new("c", v)]).into()
         })
         .collect()
 }
@@ -75,7 +75,7 @@ pub fn card(theme: &Theme, content: View) -> View {
     // single child that reports content width (an Expander, a lone button)
     // otherwise shrank the whole card to a sliver — the quota groups rendered
     // ~240 DIP wide inside a 1030 DIP page.
-    let content: View = Grid::new().children([content]);
+    let content: View = Grid::new().children([content]).into();
     let base = theme
         .page_bg
         .unwrap_or(Brush::Theme(ThemeBrush::SolidBackground));
@@ -88,46 +88,53 @@ pub fn card(theme: &Theme, content: View) -> View {
         .corner_radius(CornerRadius::uniform(theme.radius))
         .into();
     if theme.accent_edge {
-        Grid::new().children([
-            bg_base,
-            bg_layer,
-            Border::new()
-                .border_brush(theme.card_border)
-                .border_thickness(Thickness::uniform(1.0))
-                .corner_radius(CornerRadius::uniform(theme.radius))
-                .content(
-                    Grid::new()
-                        .columns([GridLength::Auto, GridLength::STAR])
-                        .children([
-                            Border::new()
-                                .grid_column(0)
-                                .width(3.0)
-                                .background(theme.accent)
-                                .corner_radius(CornerRadius::new(
-                                    (theme.radius - 1.0).max(0.0),
-                                    0.0,
-                                    (theme.radius - 1.0).max(0.0),
-                                    0.0,
-                                ))
-                                .into(),
-                            Border::new()
-                                .grid_column(1)
-                                .padding(Thickness::uniform(theme.pad))
-                                .content(content),
-                        ]),
-                ),
-        ])
+        Grid::new()
+            .children([
+                bg_base,
+                bg_layer,
+                Border::new()
+                    .border_brush(theme.card_border)
+                    .border_thickness(Thickness::uniform(1.0))
+                    .corner_radius(CornerRadius::uniform(theme.radius))
+                    .content(
+                        Grid::new()
+                            .columns([GridLength::Auto, GridLength::STAR])
+                            .children([
+                                Border::new()
+                                    .grid_column(0)
+                                    .width(3.0)
+                                    .background(theme.accent)
+                                    .corner_radius(CornerRadius::new(
+                                        (theme.radius - 1.0).max(0.0),
+                                        0.0,
+                                        (theme.radius - 1.0).max(0.0),
+                                        0.0,
+                                    ))
+                                    .into(),
+                                Border::new()
+                                    .grid_column(1)
+                                    .padding(Thickness::uniform(theme.pad))
+                                    .content(content)
+                                    .into(),
+                            ]),
+                    )
+                    .into(),
+            ])
+            .into()
     } else {
-        Grid::new().children([
-            bg_base,
-            bg_layer,
-            Border::new()
-                .border_brush(theme.card_border)
-                .border_thickness(theme.card_border_thickness())
-                .corner_radius(CornerRadius::uniform(theme.radius))
-                .padding(Thickness::uniform(theme.pad))
-                .content(content),
-        ])
+        Grid::new()
+            .children([
+                bg_base,
+                bg_layer,
+                Border::new()
+                    .border_brush(theme.card_border)
+                    .border_thickness(theme.card_border_thickness())
+                    .corner_radius(CornerRadius::uniform(theme.radius))
+                    .padding(Thickness::uniform(theme.pad))
+                    .content(content)
+                    .into(),
+            ])
+            .into()
     }
 }
 
@@ -143,14 +150,18 @@ pub fn section_header(theme: &Theme, icon: Symbol, title: &str) -> View {
             Border::new()
                 .grid_column(0)
                 .vertical_alignment(VerticalAlignment::Center)
-                .content(SymbolIcon::new().symbol(icon)),
-            Border::new().grid_column(1).content(
-                TextBlock::new()
-                    .text(title)
-                    .font_size(theme.h2_size)
-                    .font_weight(FontWeight::SEMI_BOLD)
-                    .vertical_alignment(VerticalAlignment::Center),
-            ),
+                .content(SymbolIcon::new().symbol(icon))
+                .into(),
+            Border::new()
+                .grid_column(1)
+                .content(
+                    TextBlock::new()
+                        .text(title)
+                        .font_size(theme.h2_size)
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .vertical_alignment(VerticalAlignment::Center),
+                )
+                .into(),
             Border::new()
                 .grid_column(2)
                 .height(1.0)
@@ -158,6 +169,7 @@ pub fn section_header(theme: &Theme, icon: Symbol, title: &str) -> View {
                 .vertical_alignment(VerticalAlignment::Center)
                 .into(),
         ])
+        .into()
 }
 
 /// A titled group: its header and cards in one block, the header 8 DIP above
@@ -188,7 +200,8 @@ pub fn section_with(
                 Border::new()
                     .grid_column(0)
                     .vertical_alignment(VerticalAlignment::Center)
-                    .content(section_header(theme, icon, title)),
+                    .content(section_header(theme, icon, title))
+                    .into(),
                 Border::new()
                     .grid_column(1)
                     .vertical_alignment(VerticalAlignment::Center)
@@ -197,8 +210,10 @@ pub fn section_with(
                             .orientation(Orientation::Horizontal)
                             .spacing(8.0)
                             .keyed_children(crate::pages::keyed(actions)),
-                    ),
+                    )
+                    .into(),
             ])
+            .into()
     };
     let mut children: Vec<View> = vec![head];
     children.extend(cards);
@@ -206,6 +221,7 @@ pub fn section_with(
         .orientation(Orientation::Vertical)
         .spacing(8.0)
         .keyed_children(crate::pages::keyed(children))
+        .into()
 }
 
 /// Shared chrome for the in-page floating panels (filter pickers on the data
@@ -251,10 +267,9 @@ pub fn overlay_panel(theme: &Theme, title: &str, close: View, body: View) -> Vie
                     )),
                 body,
             )),
-        );
-    Grid::new()
-        .exit_transition(ExitTransition::fade(std::time::Duration::from_millis(120)))
-        .children([base_layer, tint, frame])
+        )
+        .into();
+    Grid::new().children([base_layer, tint, frame]).into()
 }
 
 /// Centered "nothing here" placeholder. `loading` already centers its ring and
@@ -263,21 +278,24 @@ pub fn overlay_panel(theme: &Theme, title: &str, close: View, body: View) -> Vie
 pub fn empty_state(theme: &Theme, text: &str) -> View {
     // Every call site sits inside a card, which already pads 16 — the old
     // 24 on top of that made an empty list read as a 40 DIP hole.
-    Border::new().padding(Thickness::xy(0.0, 8.0)).content(
-        StackPanel::new()
-            .orientation(Orientation::Vertical)
-            .spacing(8.0)
-            .horizontal_alignment(HorizontalAlignment::Center)
-            .children((
-                SymbolIcon::new().symbol(Symbol::List),
-                TextBlock::new()
-                    .text(tr(text))
-                    .font_size(theme.body_size)
-                    .foreground(theme.subtle)
-                    .text_wrapping(TextWrapping::Wrap)
-                    .horizontal_alignment(HorizontalAlignment::Center),
-            )),
-    )
+    Border::new()
+        .padding(Thickness::xy(0.0, 8.0))
+        .content(
+            StackPanel::new()
+                .orientation(Orientation::Vertical)
+                .spacing(8.0)
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .children((
+                    SymbolIcon::new().symbol(Symbol::List),
+                    TextBlock::new()
+                        .text(tr(text))
+                        .font_size(theme.body_size)
+                        .foreground(theme.subtle)
+                        .text_wrapping(TextWrapping::Wrap)
+                        .horizontal_alignment(HorizontalAlignment::Center),
+                )),
+        )
+        .into()
 }
 
 /// Emphasis tones — used sparingly: only state signals earn color.
@@ -313,6 +331,7 @@ pub fn badge(theme: &Theme, text: String, tone: BadgeTone) -> View {
                 .font_size(theme.label_size)
                 .foreground(brush),
         )
+        .into()
 }
 
 /// A single stat tile: icon + label + big number + sub-line.
@@ -363,7 +382,8 @@ pub fn stat_card(
                     .text(sub)
                     .font_size(theme.label_size)
                     .foreground(theme.accent_soft),
-            )),
+            ))
+            .into(),
     )
 }
 
@@ -620,8 +640,9 @@ pub fn trend_strip(
         .on_pointer_exited(ctx.callback(|_| Msg::TrendLeave))
         .content(defer_slot(
             defer,
-            windows_canvas::canvas_invalidated(&trend.inv, move |ctx| {
-                use windows_canvas::{ColorF, Rect, TextAlignment, TextFormat, Vector2};
+            crate::gpu_device::shared_canvas(&trend.inv, move |ctx| {
+                use windows_canvas::{ColorF, Rect, Vector2};
+                use windows_text::{TextAlignment, TextFormat};
                 // Clear before the early return — an empty `days` must still wipe
                 // the previous frame, otherwise stale bars linger after filters.
                 // Painted with the card fill: swapchain transparency blends onto
@@ -632,7 +653,7 @@ pub fn trend_strip(
                     return Ok(());
                 }
 
-                let tf = TextFormat::new(&family, label_pt)?;
+                let tf = TextFormat::new(&family, label_pt);
                 let tf_r = tf.clone().with_alignment(TextAlignment::Trailing);
                 let ink = ctx.create_solid_brush(subtle)?;
                 let line = ctx.create_solid_brush(divider)?;
@@ -769,16 +790,14 @@ pub fn trend_strip(
                     }
                     // Legend after the max label — measure the real inked
                     // bounds (left + width) instead of estimating per-glyph.
-                    let max_end = windows_canvas::TextLayout::new(&max_text, &tf, 160.0, top)
-                        .map(|l| {
-                            let m = l.metrics();
-                            m.left + m.width
-                        })
-                        .unwrap_or(80.0);
+                    let max_metrics =
+                        windows_text::TextLayout::new(&max_text, &tf, 160.0, top).metrics();
+                    let max_end = max_metrics.left + max_metrics.width;
                     let legend_label = t!("移动平均");
-                    let legend_w = windows_canvas::TextLayout::new(legend_label, &tf, 200.0, top)
-                        .map(|l| l.metrics().width + 20.0)
-                        .unwrap_or(100.0);
+                    let legend_w = windows_text::TextLayout::new(legend_label, &tf, 200.0, top)
+                        .metrics()
+                        .width
+                        + 20.0;
                     let lx = (max_end + 16.0)
                         .min((w - 220.0 - legend_w).max(max_end + 4.0))
                         .round();
@@ -889,6 +908,7 @@ pub fn trend_strip(
                 Ok(())
             }),
         ))
+        .into()
 }
 
 /// Where the heatmap grid sits inside its canvas — written by the draw pass,
@@ -1000,15 +1020,16 @@ pub fn heatmap(
         .on_pointer_exited(ctx.callback(|_| Msg::HeatLeave))
         .content(defer_slot(
             defer,
-            windows_canvas::canvas_invalidated(&handle.inv, move |ctx| {
+            crate::gpu_device::shared_canvas(&handle.inv, move |ctx| {
                 use crate::heat;
-                use windows_canvas::{ColorF, Rect, RoundedRect, TextAlignment, TextFormat};
+                use windows_canvas::{ColorF, Rect, RoundedRect};
+                use windows_text::{TextAlignment, TextFormat};
                 ctx.clear(card_bg);
                 let (w, h) = (ctx.width, ctx.height);
                 if w < 80.0 || h < 40.0 || days.is_empty() {
                     return Ok(());
                 }
-                let tf = TextFormat::new(&family, label_pt)?;
+                let tf = TextFormat::new(&family, label_pt);
                 let tf_r = tf.clone().with_alignment(TextAlignment::Trailing);
                 let ink = ctx.create_solid_brush(subtle)?;
                 let level_brush = |lv: u8| ctx.create_solid_brush(colors[usize::from(lv)]);
@@ -1206,6 +1227,7 @@ pub fn heatmap(
                 Ok(())
             }),
         ))
+        .into()
 }
 
 /// Canvas slot content. Every `canvas_invalidated` builds its *own* GPU device
@@ -1319,11 +1341,9 @@ fn donut(theme: &Theme, spec: DonutSpec<'_>, ctx: &mut ViewContext<Shell>) -> Vi
         .on_pointer_exited(ctx.callback(move |_| Msg::DonutHover(key, None)))
         .content(defer_slot(
             defer,
-            windows_canvas::canvas_invalidated(&handle.inv, move |ctx| {
-                use windows_canvas::{
-                    ColorF, ParagraphAlignment, PathBuilder, Rect, TextAlignment, TextFormat,
-                    Vector2,
-                };
+            crate::gpu_device::shared_canvas(&handle.inv, move |ctx| {
+                use windows_canvas::{ColorF, PathBuilder, Rect, Vector2};
+                use windows_text::{FontWeight, ParagraphAlignment, TextAlignment, TextFormat};
                 ctx.clear(card_bg);
                 let (w, h) = (ctx.width, ctx.height);
                 if w < 40.0 || total <= 0.0 {
@@ -1381,7 +1401,8 @@ fn donut(theme: &Theme, spec: DonutSpec<'_>, ctx: &mut ViewContext<Shell>) -> Vi
                 let ink = ctx.create_solid_brush(subtle)?;
                 // Center always shows the total — hover detail lives in the
                 // bubble, which has room the hole never did.
-                let tf = TextFormat::new_bold(&family, body_pt)?
+                let tf = TextFormat::new(&family, body_pt)
+                    .with_weight(FontWeight::BOLD)
                     .with_alignment(TextAlignment::Center)
                     .with_paragraph_alignment(ParagraphAlignment::Center);
                 ctx.draw_text(
@@ -1422,8 +1443,9 @@ fn donut(theme: &Theme, spec: DonutSpec<'_>, ctx: &mut ViewContext<Shell>) -> Vi
                     };
                     let detail = format!("{:.1}% · {}", v / total * 100.0, fmt_v(*v));
                     let rank = crate::tf!("第 {} / {} 项", i + 1, slices.len());
-                    let tf_name = TextFormat::new_bold(&family, label_pt + 1.0)?;
-                    let tf_val = TextFormat::new(&family, label_pt)?;
+                    let tf_name =
+                        TextFormat::new(&family, label_pt + 1.0).with_weight(FontWeight::BOLD);
+                    let tf_val = TextFormat::new(&family, label_pt);
                     let name_ink = ctx.create_solid_brush(accent)?;
                     let body_ink =
                         ctx.create_solid_brush(ColorF::from_rgba8(235, 235, 235, 255))?;
@@ -1460,6 +1482,7 @@ fn donut(theme: &Theme, spec: DonutSpec<'_>, ctx: &mut ViewContext<Shell>) -> Vi
                 Ok(())
             }),
         ))
+        .into()
 }
 
 /// Ring geometry inside the `w×h` canvas — the ring occupies the left
@@ -1550,6 +1573,7 @@ pub fn donut_cell(
                     .horizontal_alignment(align)
                     .vertical_alignment(VerticalAlignment::Center)
                     .content(v)
+                    .into()
             };
             cells.push(cell(
                 0,
@@ -1624,12 +1648,14 @@ pub fn donut_cell(
                 .orientation(Orientation::Horizontal)
                 .spacing(12.0)
                 .vertical_alignment(VerticalAlignment::Center)
-                .children([donut_view, legend_view])
+                .children([donut_view, legend_view.into()])
+                .into()
         } else {
             StackPanel::new()
                 .orientation(Orientation::Vertical)
                 .spacing(6.0)
-                .children([donut_view, legend_view])
+                .children([donut_view, legend_view.into()])
+                .into()
         }
     };
     StackPanel::new()
@@ -1642,6 +1668,7 @@ pub fn donut_cell(
                 .foreground(theme.subtle),
             body,
         ))
+        .into()
 }
 
 /// Any row content with the list chrome every stacked list shares: 3 DIPs of
@@ -1652,12 +1679,15 @@ pub fn ruled_row(theme: &Theme, content: impl Into<View>) -> View {
     } else {
         Border::new().height(0.0).into()
     };
-    Border::new().padding(Thickness::xy(0.0, 3.0)).content(
-        StackPanel::new()
-            .orientation(Orientation::Vertical)
-            .spacing(0.0)
-            .children((content.into(), divider)),
-    )
+    Border::new()
+        .padding(Thickness::xy(0.0, 3.0))
+        .content(
+            StackPanel::new()
+                .orientation(Orientation::Vertical)
+                .spacing(0.0)
+                .children((content.into(), divider)),
+        )
+        .into()
 }
 
 /// Resolves a pointer coordinate within a `size×size` clock face to an hour slot (0..=23).
@@ -1749,12 +1779,11 @@ pub fn clock_dial(
                 }
             }
         }))
-        .content(windows_canvas::canvas_invalidated(&dial.inv, move |ctx| {
+        .content(crate::gpu_device::shared_canvas(&dial.inv, move |ctx| {
             use windows_canvas::{
-                CapStyle, ColorF, Ellipse, LineJoin, ParagraphAlignment, PathBuilder, Rect,
-                StrokeStyleBuilder, TextAlignment, TextFormat, Vector2,
+                CapStyle, ColorF, Ellipse, LineJoin, PathBuilder, Rect, StrokeStyleBuilder, Vector2,
             };
-
+            use windows_text::{FontWeight, ParagraphAlignment, TextAlignment, TextFormat};
             ctx.clear(card_bg);
 
             // 1. Interpolation step for continuous, decoupled rotation animation
@@ -1862,10 +1891,11 @@ pub fn clock_dial(
             let is_single = s_target == e_target;
             let hover_h = shared.hover_hour.get();
 
-            let tf_slot = TextFormat::new(&family, label_pt)?
+            let tf_slot = TextFormat::new(&family, label_pt)
                 .with_alignment(TextAlignment::Center)
                 .with_paragraph_alignment(ParagraphAlignment::Center);
-            let tf_slot_bold = TextFormat::new_bold(&family, label_pt)?
+            let tf_slot_bold = TextFormat::new(&family, label_pt)
+                .with_weight(FontWeight::BOLD)
                 .with_alignment(TextAlignment::Center)
                 .with_paragraph_alignment(ParagraphAlignment::Center);
 
@@ -1990,10 +2020,11 @@ pub fn clock_dial(
                 1.0,
             );
 
-            let tf_hub_title = TextFormat::new_bold(&family, body_pt)?
+            let tf_hub_title = TextFormat::new(&family, body_pt)
+                .with_weight(FontWeight::BOLD)
                 .with_alignment(TextAlignment::Center)
                 .with_paragraph_alignment(ParagraphAlignment::Center);
-            let tf_hub_sub = TextFormat::new(&family, small_pt)?
+            let tf_hub_sub = TextFormat::new(&family, small_pt)
                 .with_alignment(TextAlignment::Center)
                 .with_paragraph_alignment(ParagraphAlignment::Center);
 
@@ -2045,6 +2076,7 @@ pub fn clock_dial(
 
             Ok(())
         }))
+        .into()
 }
 
 #[cfg(test)]

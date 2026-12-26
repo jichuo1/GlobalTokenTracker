@@ -16,6 +16,7 @@ use globaltokentracker_core::store::{EventRow, PriceRow};
 use globaltokentracker_core::update::Release;
 use globaltokentracker_core::viewmodel::Range;
 use globaltokentracker_core::viewmodel::{app_display, fmt};
+use std::rc::Rc;
 use windows_reactor::*;
 
 mod history;
@@ -31,12 +32,16 @@ pub fn keyed(views: Vec<View>) -> impl Iterator<Item = KeyedView> {
 }
 
 fn cell(col: i32, v: View) -> View {
-    Border::new().grid_column(col).content(v)
+    Border::new().grid_column(col).content(v).into()
 }
 
 /// Grid cell with an explicit row — reflow grids need both coordinates.
 fn cell_rc(col: i32, row: i32, v: View) -> View {
-    Border::new().grid_column(col).grid_row(row).content(v)
+    Border::new()
+        .grid_column(col)
+        .grid_row(row)
+        .content(v)
+        .into()
 }
 
 /// Minimum cell width for the reflow grids (stat cards + share donuts).
@@ -71,6 +76,7 @@ fn reflow_grid(theme: &Theme, items: Vec<View>, cols: usize) -> View {
         .keyed_children(items.into_iter().enumerate().map(|(i, v)| {
             KeyedView::new(i as u64, cell_rc((i % cols) as i32, (i / cols) as i32, v))
         }))
+        .into()
 }
 
 /// Rows the overview quota card lists before pointing at the Quota page.
@@ -133,7 +139,8 @@ fn quota_strip_row(theme: &Theme, q: &globaltokentracker_core::store::QuotaRow) 
                 } else {
                     w::BadgeTone::Warn
                 },
-            )),
+            ))
+            .into(),
         (_, _, Some(p)) => side_text(theme, format!("{p:.0}%")),
         _ => side_text(theme, "—".into()),
     };
@@ -142,7 +149,8 @@ fn quota_strip_row(theme: &Theme, q: &globaltokentracker_core::store::QuotaRow) 
         StackPanel::new()
             .orientation(Orientation::Horizontal)
             .spacing(8.0)
-            .keyed_children(keyed(name)),
+            .keyed_children(keyed(name))
+            .into(),
         260.0,
         if q.window_kind == "credits" {
             None
@@ -215,6 +223,7 @@ fn vstack(spacing: f64, children: Vec<View>) -> View {
         .orientation(Orientation::Vertical)
         .spacing(spacing)
         .keyed_children(keyed(children))
+        .into()
 }
 
 fn loading(theme: &Theme, scanning: bool) -> View {
@@ -238,6 +247,7 @@ fn loading(theme: &Theme, scanning: bool) -> View {
         .spacing(12.0)
         .horizontal_alignment(HorizontalAlignment::Center)
         .keyed_children(keyed(children))
+        .into()
 }
 
 /// Top band of a page: title left, actions right.
@@ -261,7 +271,8 @@ fn header(theme: &Theme, title: &str, actions: Vec<View>) -> View {
                         // Long titles ("价目表（$/1M tokens）") wrap instead of
                         // squeezing the action strip to zero on narrow windows.
                         .text_wrapping(TextWrapping::Wrap),
-                ),
+                )
+                .into(),
             Border::new()
                 .grid_column(1)
                 .vertical_alignment(VerticalAlignment::Center)
@@ -270,8 +281,10 @@ fn header(theme: &Theme, title: &str, actions: Vec<View>) -> View {
                         .orientation(Orientation::Horizontal)
                         .spacing(10.0)
                         .keyed_children(keyed(actions)),
-                ),
+                )
+                .into(),
         ])
+        .into()
 }
 
 /// Custom-range calendar state owned by `Shell`: the month on show and the
@@ -339,6 +352,7 @@ fn cal_day(
                 theme.text
             }),
     )
+    .into()
 }
 
 /// Which month-navigation arrows a month grid carries — with two months
@@ -377,37 +391,46 @@ fn cal_month(
             .is_enabled(enabled)
             .on_click(ctx.callback(move |_| Msg::CalMonth(delta)))
             .content(label)
+            .into()
     };
     let head: View = StackPanel::new()
         .orientation(Orientation::Horizontal)
         .children([
             arrow("‹", -1, nav.prev, true, ctx),
-            Border::new().width(cw * 5.0).content(
-                TextBlock::new()
-                    .text(tf!("{} 年 {} 月", y, m))
-                    .font_size(theme.body_size)
-                    .font_weight(FontWeight::SEMI_BOLD)
-                    .horizontal_alignment(HorizontalAlignment::Center)
-                    .vertical_alignment(VerticalAlignment::Center),
-            ),
+            Border::new()
+                .width(cw * 5.0)
+                .content(
+                    TextBlock::new()
+                        .text(tf!("{} 年 {} 月", y, m))
+                        .font_size(theme.body_size)
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .vertical_alignment(VerticalAlignment::Center),
+                )
+                .into(),
             arrow("›", 1, nav.next, nav.next_enabled, ctx),
-        ]);
+        ])
+        .into();
     let weekdays: View = StackPanel::new()
         .orientation(Orientation::Horizontal)
         .keyed_children(keyed(
             ["一", "二", "三", "四", "五", "六", "日"]
                 .iter()
                 .map(|w| -> View {
-                    Border::new().width(cw).content(
-                        TextBlock::new()
-                            .text(tr(w))
-                            .font_size(theme.label_size)
-                            .foreground(theme.subtle)
-                            .horizontal_alignment(HorizontalAlignment::Center),
-                    )
+                    Border::new()
+                        .width(cw)
+                        .content(
+                            TextBlock::new()
+                                .text(tr(w))
+                                .font_size(theme.label_size)
+                                .foreground(theme.subtle)
+                                .horizontal_alignment(HorizontalAlignment::Center),
+                        )
+                        .into()
                 })
                 .collect(),
-        ));
+        ))
+        .into();
 
     let lead = i64::from(month_first.weekday().to_monday_zero_offset());
     let mut rows: Vec<View> = vec![head, weekdays];
@@ -426,7 +449,8 @@ fn cal_month(
         rows.push(
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
-                .keyed_children(keyed(cells)),
+                .keyed_children(keyed(cells))
+                .into(),
         );
     }
     vstack(2.0, rows)
@@ -538,6 +562,7 @@ fn custom_range_row(
                 cal_month(theme, ctx, prev, sel, today, size, left),
                 cal_month(theme, ctx, shown, sel, today, size, right),
             ])
+            .into()
     } else {
         let nav = CalNav {
             prev: true,
@@ -566,6 +591,7 @@ fn custom_range_row(
                 .min_width(72.0)
                 .on_click(ctx.callback(move |_| Msg::CalQuick(k)))
                 .content(TextBlock::new().text(tr(k)).font_size(theme.label_size))
+                .into()
         })
         .collect();
     let quick_row = StackPanel::new()
@@ -605,7 +631,8 @@ fn custom_range_row(
                 .foreground(theme.subtle)
                 .margin(Thickness::new(0.0, 14.0, 0.0, 2.0)),
             quick_row,
-        ));
+        ))
+        .into();
 
     // Hour block: dial + its caption column.
     let live_until = if first == today { now.hour() } else { 23 };
@@ -652,7 +679,8 @@ fn custom_range_row(
         .orientation(Orientation::Horizontal)
         .spacing(16.0)
         .vertical_alignment(VerticalAlignment::Center)
-        .children((dial, dial_text));
+        .children((dial, dial_text))
+        .into();
 
     let rule_v = || -> View {
         Border::new()
@@ -670,11 +698,13 @@ fn custom_range_row(
             vec![
                 Border::new()
                     .horizontal_alignment(HorizontalAlignment::Center)
-                    .content(calendar),
+                    .content(calendar)
+                    .into(),
                 rule_h(),
                 Border::new()
                     .horizontal_alignment(HorizontalAlignment::Center)
-                    .content(vstack(16.0, vec![info, hours])),
+                    .content(vstack(16.0, vec![info, hours]))
+                    .into(),
             ],
         ),
         // Calendar pinned left; info over the hour block on the right.
@@ -684,7 +714,8 @@ fn custom_range_row(
                 cell(0, calendar),
                 cell(1, rule_v()),
                 cell(2, vstack(16.0, vec![info, rule_h(), hours])),
-            ]),
+            ])
+            .into(),
         // Everything on one row: calendar(s) | info | hour block.
         CalLayout::Row | CalLayout::WideRow => Grid::new()
             .columns([
@@ -700,7 +731,8 @@ fn custom_range_row(
                 cell(2, info),
                 cell(3, rule_v()),
                 cell(4, hours),
-            ]),
+            ])
+            .into(),
     };
     w::card(theme, body)
 }
@@ -715,6 +747,7 @@ fn page_frame(theme: &Theme, body: View) -> View {
     ScrollViewer::new()
         .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
         .content(frame.content(body))
+        .into()
 }
 
 /// Assemble raw top-level blocks into the scrolled page — each block gets a
@@ -739,6 +772,7 @@ pub fn bounded_frame_page(theme: &Theme, gap: f64, blocks: Vec<View>, slide: &Sl
                 )
                 .content(vstack(gap, w::slide_children(blocks, slide))),
         )
+        .into()
 }
 
 pub fn canvas_frame_page(theme: &Theme, _gap: f64, blocks: Vec<View>, slide: &Slide) -> View {
@@ -756,6 +790,7 @@ pub fn canvas_frame_page(theme: &Theme, _gap: f64, blocks: Vec<View>, slide: &Sl
                 .rows([GridLength::STAR])
                 .keyed_children(keyed(w::slide_children(blocks, slide))),
         )
+        .into()
 }
 
 // ---------------------------------------------------------------- overview
@@ -797,28 +832,32 @@ fn edit_chrome(theme: &Theme, page: &str, id: &'static str, ctx: &mut ViewContex
                         .content(t!("隐藏")),
                 )),
         )
+        .into()
 }
 
 fn hidden_chip(theme: &Theme, page: &str, id: &'static str, ctx: &mut ViewContext<Shell>) -> View {
     let page = page.to_string();
-    Border::new().padding(Thickness::xy(10.0, 4.0)).content(
-        StackPanel::new()
-            .orientation(Orientation::Horizontal)
-            .spacing(8.0)
-            .children((
-                TextBlock::new()
-                    .text(tf!("已隐藏：{}", w::widget_title(id)))
-                    .font_size(theme.label_size)
-                    .foreground(theme.subtle)
-                    .vertical_alignment(VerticalAlignment::Center),
-                Button::new()
-                    .on_click(ctx.callback({
-                        let p = page.clone();
-                        move |_| Msg::HideWidget(p.clone(), id.to_string(), false)
-                    }))
-                    .content(t!("恢复")),
-            )),
-    )
+    Border::new()
+        .padding(Thickness::xy(10.0, 4.0))
+        .content(
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(8.0)
+                .children((
+                    TextBlock::new()
+                        .text(tf!("已隐藏：{}", w::widget_title(id)))
+                        .font_size(theme.label_size)
+                        .foreground(theme.subtle)
+                        .vertical_alignment(VerticalAlignment::Center),
+                    Button::new()
+                        .on_click(ctx.callback({
+                            let p = page.clone();
+                            move |_| Msg::HideWidget(p.clone(), id.to_string(), false)
+                        }))
+                        .content(t!("恢复")),
+                )),
+        )
+        .into()
 }
 
 /// Trend card header: title on the left, moving-average switch on the right.
@@ -850,24 +889,17 @@ fn trend_head(theme: &Theme, title: &str, on: bool, ctx: &mut ViewContext<Shell>
                 .on_toggled(ctx.callback(Msg::SetTrendLine))
                 .width(44.0)
                 .vertical_alignment(VerticalAlignment::Center)
-                .slots([
-                    SlotView::new(
-                        ToggleSwitchSlot::OnContent,
-                        TextBlock::new().text("").font_size(theme.label_size),
-                    ),
-                    SlotView::new(
-                        ToggleSwitchSlot::OffContent,
-                        TextBlock::new().text("").font_size(theme.label_size),
-                    ),
-                ]),
+                .on_content(TextBlock::new().text("").font_size(theme.label_size))
+                .off_content(TextBlock::new().text("").font_size(theme.label_size)),
             caption(on).grid_column(2),
         ));
     Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
         .children([
             cell(0, w::section_header(theme, Symbol::FourBars, title)),
-            cell(1, switch),
+            cell(1, switch.into()),
         ])
+        .into()
 }
 
 /// Activity heatmap card: fixed ~1-year window (follows the tool/model
@@ -892,9 +924,9 @@ fn heat_card(
         .collect();
     let selector: View = SelectorBar::new()
         .horizontal_alignment(HorizontalAlignment::Right)
-        .on_selected_text_changed(ctx.callback(|t: Option<String>| {
+        .on_selected_text_changed(ctx.callback(|t: Option<Rc<str>>| {
             // Items carry only text — map the localized label back.
-            let want = t.unwrap_or_default();
+            let want = t.map(|t| t.to_string()).unwrap_or_default();
             let m = HEAT_METRICS
                 .iter()
                 .find(|m| tr(m.label()) == want)
@@ -902,7 +934,8 @@ fn heat_card(
                 .unwrap_or_default();
             Msg::SetHeatMetric(m.key())
         }))
-        .collection_slot(SelectorBarSlot::Items, items);
+        .keyed_items(items)
+        .into();
     let head: View = Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
         .children([
@@ -911,7 +944,8 @@ fn heat_card(
                 w::section_header(theme, Symbol::Calendar, tr("活跃热力图")),
             ),
             cell(1, selector),
-        ]);
+        ])
+        .into();
     let mut col: Vec<View> = vec![
         head,
         w::heatmap(
@@ -940,7 +974,8 @@ fn heat_card(
         StackPanel::new()
             .orientation(Orientation::Vertical)
             .spacing(10.0)
-            .keyed_children(keyed(col)),
+            .keyed_children(keyed(col))
+            .into(),
     )
 }
 
@@ -1031,7 +1066,8 @@ fn overview_widget(
                             args.cols,
                             ctx,
                         ),
-                    )),
+                    ))
+                    .into(),
             ))
         }
         "heat" => Some(heat_card(theme, vm, args, ctx)),
@@ -1175,7 +1211,8 @@ fn overview_widget(
                     .children((
                         w::section_header(theme, Symbol::AllApps, &tf!("{rl} · 占比分布", rl)),
                         reflow_grid(theme, cells, args.cols),
-                    )),
+                    ))
+                    .into(),
             ))
         }
         // 模型速率卡：环形图按模型加权输出速度（Σout/Σms，非逐事件均值）
@@ -1222,7 +1259,8 @@ fn overview_widget(
             rows.push(
                 Button::new()
                     .on_click(ctx.callback(|_| Msg::Nav(Some("speed".into()))))
-                    .content(t!("查看完整速度排行榜")),
+                    .content(t!("查看完整速度排行榜"))
+                    .into(),
             );
             Some(w::card(theme, vstack(10.0, rows)))
         }
@@ -1272,7 +1310,8 @@ fn overview_widget(
                     .children((
                         w::section_header(theme, Symbol::List, &tf!("{rl} · 按工具", rl)),
                         vstack(2.0, rows),
-                    )),
+                    ))
+                    .into(),
             ))
         }
         // Span totals per device for the range (this PC first). Only once
@@ -1334,7 +1373,8 @@ fn overview_widget(
                     .children((
                         w::section_header(theme, Symbol::Remote, &tf!("{rl} · 按设备", rl)),
                         vstack(2.0, rows),
-                    )),
+                    ))
+                    .into(),
             ))
         }
         "devices" => None,
@@ -1388,7 +1428,8 @@ fn overview_widget(
                     .children((
                         w::section_header(theme, Symbol::Clock, t!("订阅配额")),
                         vstack(2.0, rows),
-                    )),
+                    ))
+                    .into(),
             ))
         }
         "unpriced" => {
@@ -1399,7 +1440,7 @@ fn overview_widget(
                 InfoBar::new()
                     .severity(InfoBarSeverity::Warning)
                     .is_open(true)
-                    .title(t!("未计价模型").to_string())
+                    .title(t!("未计价模型"))
                     .message(tf!(
                         "{} — 请在价格页补充覆写",
                         vm.unpriced
@@ -1552,6 +1593,7 @@ pub fn filter_chrome(
         // resumes with 16, so the strip reads as its own band at 8.
         .margin(Thickness::xy(CHROME_LEFT, 8.0))
         .keyed_children(keyed(pickers))
+        .into()
 }
 
 /// Label + fixed-width pill whose click toggles `kind` in `open_menu`.
@@ -1608,6 +1650,7 @@ fn picker_button(
                         )),
                 ),
         ))
+        .into()
 }
 
 /// Tool-checkbox rows plus the select-all / clear footer — extracted from the
@@ -1626,12 +1669,15 @@ fn tools_menu_items(
         checks.push(
             CheckBox::new()
                 .is_checked(checked)
-                .on_is_checked_changed(ctx.callback(move |on: bool| Msg::ToggleApp(n.clone(), on)))
+                .on_is_checked_changed(ctx.callback(move |on: Option<bool>| {
+                    Msg::ToggleApp(n.clone(), on.unwrap_or(false))
+                }))
                 .content(
                     TextBlock::new()
                         .text(name.clone())
                         .font_size(theme.body_size),
-                ),
+                )
+                .into(),
         );
     }
     // Same shape as the model picker: the list scrolls inside a cap so the
@@ -1647,7 +1693,8 @@ fn tools_menu_items(
                     .orientation(Orientation::Vertical)
                     .spacing(10.0)
                     .keyed_children(keyed(checks)),
-            ),
+            )
+            .into(),
         Border::new()
             .height(1.0)
             .background(theme.divider)
@@ -1663,7 +1710,8 @@ fn tools_menu_items(
                 Button::new()
                     .on_click(ctx.callback(|_| Msg::SetApps(Some(Vec::new()))))
                     .content(t!("清空")),
-            )),
+            ))
+            .into(),
     ]
 }
 
@@ -1684,15 +1732,16 @@ fn models_menu_items(
         checks.push(
             CheckBox::new()
                 .is_checked(checked)
-                .on_is_checked_changed(
-                    ctx.callback(move |on: bool| Msg::ToggleModel(n.clone(), on)),
-                )
+                .on_is_checked_changed(ctx.callback(move |on: Option<bool>| {
+                    Msg::ToggleModel(n.clone(), on.unwrap_or(false))
+                }))
                 .content(
                     TextBlock::new()
                         .text(truncate(name, 36))
                         .font_size(theme.body_size)
                         .tooltip(name.clone()),
-                ),
+                )
+                .into(),
         );
     }
     vec![
@@ -1704,7 +1753,8 @@ fn models_menu_items(
                     .orientation(Orientation::Vertical)
                     .spacing(10.0)
                     .keyed_children(keyed(checks)),
-            ),
+            )
+            .into(),
         Border::new()
             .height(1.0)
             .background(theme.divider)
@@ -1720,7 +1770,8 @@ fn models_menu_items(
                 Button::new()
                     .on_click(ctx.callback(|_| Msg::SetModels(Some(Vec::new()))))
                     .content(t!("清空")),
-            )),
+            ))
+            .into(),
     ]
 }
 
@@ -1749,10 +1800,11 @@ fn devices_menu_items(
         col.push(
             CheckBox::new()
                 .is_checked(checked)
-                .on_is_checked_changed(
-                    ctx.callback(move |on: bool| Msg::ToggleDevice(id.clone(), on)),
-                )
-                .content(TextBlock::new().text(label).font_size(theme.body_size)),
+                .on_is_checked_changed(ctx.callback(move |on: Option<bool>| {
+                    Msg::ToggleDevice(id.clone(), on.unwrap_or(false))
+                }))
+                .content(TextBlock::new().text(label).font_size(theme.body_size))
+                .into(),
         );
     }
     col.push(
@@ -1773,7 +1825,8 @@ fn devices_menu_items(
                 Button::new()
                     .on_click(ctx.callback(|_| Msg::SetDevices(Some(Vec::new()))))
                     .content(t!("清空")),
-            )),
+            ))
+            .into(),
     );
     col
 }
@@ -1791,15 +1844,16 @@ fn refresh_menu_items(theme: &Theme, secs: u64, ctx: &mut ViewContext<Shell>) ->
                     RadioButton::new()
                         .group_name("refresh-cadence")
                         .is_checked(s == secs)
-                        .on_checked(ctx.callback(move |on: bool| {
-                            if on {
+                        .on_checked(ctx.callback(move |on: Option<bool>| {
+                            if on.unwrap_or(false) {
                                 Msg::SetRefreshSecs(s)
                             } else {
                                 Msg::Noop
                             }
                         }))
                         .content(TextBlock::new().text(tr(label)).font_size(theme.body_size)),
-                ),
+                )
+                .into(),
         );
     }
     rows
@@ -1854,12 +1908,14 @@ pub fn dropdown_overlay(
         .children([w::overlay_panel(
             theme,
             title,
-            close,
+            close.into(),
             StackPanel::new()
                 .orientation(Orientation::Vertical)
                 .spacing(10.0)
-                .keyed_children(keyed(items)),
+                .keyed_children(keyed(items))
+                .into(),
         )])
+        .into()
 }
 
 /// Bundle for the overview page — keeps the signature under the arg limit
@@ -1915,10 +1971,10 @@ pub fn overview_page(
     };
     let is_custom = matches!(s.vm.range, Range::Custom { .. });
     let range_sel: View = SelectorBar::new()
-        .on_selected_text_changed(ctx.callback(|t: Option<String>| {
+        .on_selected_text_changed(ctx.callback(|t: Option<Rc<str>>| {
             // SelectorBarItem carries only text — map the localized label
             // back to the semantic value (works in either UI language).
-            let want = t.unwrap_or_default();
+            let want = t.map(|t| t.to_string()).unwrap_or_default();
             if want == tr("自定义") {
                 return Msg::PickCustomRange;
             }
@@ -1929,21 +1985,19 @@ pub fn overview_page(
                 .unwrap_or_default();
             Msg::SetRange(r)
         }))
-        .collection_slot(
-            SelectorBarSlot::Items,
-            [
-                KeyedView::new("today", range_item("今日", Range::Today)),
-                KeyedView::new("week", range_item("近 7 天", Range::Week)),
-                KeyedView::new("month", range_item("近 30 天", Range::Month)),
-                KeyedView::new("all", range_item("全部", Range::All)),
-                KeyedView::new(
-                    "custom",
-                    SelectorBarItem::new()
-                        .text(tr("自定义"))
-                        .is_selected(is_custom),
-                ),
-            ],
-        );
+        .keyed_items([
+            KeyedView::new("today", range_item("今日", Range::Today)),
+            KeyedView::new("week", range_item("近 7 天", Range::Week)),
+            KeyedView::new("month", range_item("近 30 天", Range::Month)),
+            KeyedView::new("all", range_item("全部", Range::All)),
+            KeyedView::new(
+                "custom",
+                SelectorBarItem::new()
+                    .text(tr("自定义"))
+                    .is_selected(is_custom),
+            ),
+        ])
+        .into();
 
     let head = header(
         theme,
@@ -1966,10 +2020,12 @@ pub fn overview_page(
             },
             Button::new()
                 .on_click(ctx.callback(|_| Msg::ToggleEdit))
-                .content(if editing { t!("完成") } else { t!("布局") }),
+                .content(if editing { t!("完成") } else { t!("布局") })
+                .into(),
             Button::new()
                 .on_click(ctx.callback(|_| Msg::Rescan))
-                .content(t!("刷新")),
+                .content(t!("刷新"))
+                .into(),
         ]
         .into_iter()
         .collect(),
@@ -1988,7 +2044,7 @@ pub fn overview_page(
                     let cols = fit_cols(width, REFLOW_MIN_CELL, 12.0, WIDTH_TIERS);
                     if cols != last.get() {
                         last.set(cols);
-                        let _ = on_width.call(cols);
+                        on_width.call(cols);
                     }
                 }
             });
@@ -2003,7 +2059,8 @@ pub fn overview_page(
             .children((
                 head,
                 SwapChainPanel::new().element_ref(args.ruler).height(1.0),
-            )),
+            ))
+            .into(),
     ];
 
     if let Range::Custom { start_ms, end_ms } = s.vm.range {
@@ -2168,7 +2225,7 @@ fn detail_layout(theme: &Theme, width: f64) -> (Vec<GridLength>, [Option<i32>; 9
 }
 
 fn dcell(col: i32, v: View) -> View {
-    Border::new().grid_column(col).content(v)
+    Border::new().grid_column(col).content(v).into()
 }
 
 fn dtext(theme: &Theme, text: String, right: bool) -> TextBlock {
@@ -2218,6 +2275,7 @@ fn detail_header(theme: &Theme, width: f64) -> View {
         .border_brush(theme.divider)
         .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
         .content(Grid::new().columns(cols).keyed_children(keyed(cells)))
+        .into()
 }
 
 fn event_row(theme: &Theme, r: &EventRow, zebra: bool, width: f64) -> View {
@@ -2295,7 +2353,8 @@ fn event_row(theme: &Theme, r: &EventRow, zebra: bool, width: f64) -> View {
                 .orientation(Orientation::Horizontal)
                 .spacing(6.0)
                 .horizontal_alignment(HorizontalAlignment::Right)
-                .keyed_children(keyed(cost_children)),
+                .keyed_children(keyed(cost_children))
+                .into(),
         ),
         put(7, dtext(theme, fmt::duration(r.duration_ms), true).into()),
         put(
@@ -2437,7 +2496,8 @@ pub fn detail_page(
         nav.push(
             Button::new()
                 .on_click(ctx.callback(move |_| Msg::DetailPage(page - 1)))
-                .content(t!("← 上一页")),
+                .content(t!("← 上一页"))
+                .into(),
         );
     }
     nav.push(
@@ -2457,7 +2517,8 @@ pub fn detail_page(
         nav.push(
             Button::new()
                 .on_click(ctx.callback(move |_| Msg::DetailPage(page + 1)))
-                .content(t!("下一页 →")),
+                .content(t!("下一页 →"))
+                .into(),
         );
     }
     // Peers share hourly totals, not events: the table is this PC's alone.
@@ -2480,7 +2541,8 @@ pub fn detail_page(
                 StackPanel::new()
                     .orientation(Orientation::Horizontal)
                     .spacing(8.0)
-                    .keyed_children(keyed(nav)),
+                    .keyed_children(keyed(nav))
+                    .into(),
             ],
         ),
         w::card(
@@ -2519,7 +2581,7 @@ fn table_ruler(
                     let w = width.floor();
                     if w > 0.0 && w != last.get() {
                         last.set(w);
-                        let _ = on_width.call(w);
+                        on_width.call(w);
                     }
                 }
             });
@@ -2556,7 +2618,7 @@ fn virtual_rows<T: 'static>(
             move |i| {
                 let body = row(&theme, &rows[i], i % 2 == 1, width);
                 if width > 0.0 {
-                    Border::new().width(width).content(body)
+                    Border::new().width(width).content(body).into()
                 } else {
                     body
                 }
@@ -2591,7 +2653,8 @@ fn quota_row(theme: &Theme, q: &globaltokentracker_core::store::QuotaRow) -> Vie
         StackPanel::new()
             .orientation(Orientation::Horizontal)
             .spacing(8.0)
-            .keyed_children(keyed(title)),
+            .keyed_children(keyed(title))
+            .into(),
     )];
     // Right-hand pill: the balance for credit rows (they have no percent),
     // the used percent otherwise.
@@ -2626,7 +2689,8 @@ fn quota_row(theme: &Theme, q: &globaltokentracker_core::store::QuotaRow) -> Vie
     let mut body: Vec<View> = vec![
         Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
-            .keyed_children(keyed(head)),
+            .keyed_children(keyed(head))
+            .into(),
     ];
     if let Some(pct) = q.used_percent {
         body.push(
@@ -2731,7 +2795,8 @@ pub fn quota_page(
                                 .text(tf!("{} · {} 项配额", g.display, g.rows.len()))
                                 .font_weight(FontWeight::SEMI_BOLD)
                                 .vertical_alignment(VerticalAlignment::Center),
-                        )),
+                        ))
+                        .into(),
                 ),
                 cell(
                     1,
@@ -2747,7 +2812,8 @@ pub fn quota_page(
                             } else {
                                 w::BadgeTone::Muted
                             },
-                        )),
+                        ))
+                        .into(),
                 ),
                 cell(
                     2,
@@ -2759,7 +2825,8 @@ pub fn quota_page(
                                 .font_size(theme.label_size)
                                 .foreground(theme.subtle)
                                 .vertical_alignment(VerticalAlignment::Center),
-                        ),
+                        )
+                        .into(),
                 ),
             ]);
         let header_btn = Button::new()
@@ -2768,7 +2835,7 @@ pub fn quota_page(
             .horizontal_content_alignment(HorizontalAlignment::Stretch)
             .on_click(ctx.callback(move |_| Msg::SetQuotaGroup(app_key.clone(), !open)))
             .content(header);
-        let mut inner: Vec<View> = vec![header_btn];
+        let mut inner: Vec<View> = vec![header_btn.into()];
         if open {
             // A hairline between windows keeps rows with and without a bar
             // reading as separate entries.
@@ -2860,10 +2927,11 @@ pub fn sources_page(
                 .children((
                     SymbolIcon::new().symbol(Symbol::World),
                     TextBlock::new()
-                        .text(app_display(&h.source).to_string())
+                        .text(app_display(&h.source))
                         .font_weight(FontWeight::SEMI_BOLD)
                         .vertical_alignment(VerticalAlignment::Center),
-                )),
+                ))
+                .into(),
             TextBlock::new()
                 .text(tf!(
                     "{} 文件 · 累计 {} 行 · 游标 {} · 上次 {}",
@@ -2898,7 +2966,8 @@ pub fn sources_page(
                         StackPanel::new()
                             .orientation(Orientation::Vertical)
                             .spacing(4.0)
-                            .keyed_children(keyed(rows)),
+                            .keyed_children(keyed(rows))
+                            .into(),
                     ),
                     cell(
                         1,
@@ -2913,7 +2982,8 @@ pub fn sources_page(
                                 .into()
                         },
                     ),
-                ]),
+                ])
+                .into(),
         ));
     }
     if list.is_empty() {
@@ -2974,7 +3044,8 @@ fn paired_device_card(
                     .font_weight(FontWeight::SEMI_BOLD)
                     .vertical_alignment(VerticalAlignment::Center),
                 w::badge(theme, p.last_address.clone(), w::BadgeTone::Muted),
-            )),
+            ))
+            .into(),
     ];
     match &p.last_error_code {
         Some(code) => lines.push(warn_text(theme, crate::devices::message(code))),
@@ -3026,16 +3097,19 @@ fn paired_device_card(
                                 p.enabled,
                                 ctx.callback(move |on: bool| Msg::SetPeerEnabled(id.clone(), on)),
                             ),
-                        )),
+                        ))
+                        .into(),
                 ),
                 cell(
                     2,
                     Button::new()
                         .vertical_alignment(VerticalAlignment::Center)
                         .on_click(ctx.callback(move |_| Msg::ForgetAsk(fid.clone(), fname.clone())))
-                        .content(t!("忘记…")),
+                        .content(t!("忘记…"))
+                        .into(),
                 ),
-            ]),
+            ])
+            .into(),
     )
 }
 
@@ -3058,7 +3132,8 @@ pub fn devices_page(
             t!("正在同步…")
         } else {
             t!("立即同步")
-        });
+        })
+        .into();
     let mut blocks: Vec<View> = vec![header(theme, t!("设备"), vec![sync_btn])];
 
     // This PC.
@@ -3160,12 +3235,12 @@ pub fn devices_page(
                 TextBox::new()
                     .text(pair.addr.clone())
                     .placeholder_text("192.168.1.20:4319")
-                    .on_text_changed(ctx.callback(Msg::PairAddr))
+                    .on_text_changed(ctx.callback(|v: Rc<str>| Msg::PairAddr(v.to_string())))
                     .width(240.0),
                 TextBox::new()
                     .text(pair.code.clone())
                     .placeholder_text(t!("配对码"))
-                    .on_text_changed(ctx.callback(Msg::PairCode))
+                    .on_text_changed(ctx.callback(|v: Rc<str>| Msg::PairCode(v.to_string())))
                     .width(120.0),
                 Button::new()
                     .is_enabled(pair.ready())
@@ -3175,7 +3250,7 @@ pub fn devices_page(
                     } else {
                         t!("配对")
                     }),
-            )),
+            )).into(),
     ];
     if let Some(code) = &pair.error {
         form.push(warn_text(theme, crate::devices::message(code)));
@@ -3203,7 +3278,8 @@ pub fn devices_page(
             t!("正在查找设备…")
         } else {
             t!("查找设备")
-        });
+        })
+        .into();
     let mut nearby: Vec<View> = Vec::new();
     for d in args.nearby {
         let mut left: Vec<View> = vec![
@@ -3232,11 +3308,13 @@ pub fn devices_page(
                 .is_enabled(!addr.is_empty())
                 .on_click(ctx.callback(move |_| Msg::PairUse(addr.clone())))
                 .content(t!("用此地址配对"))
+                .into()
         };
         nearby.push(
             Grid::new()
                 .columns([GridLength::STAR, GridLength::Auto])
-                .children([cell(0, vstack(2.0, left)), cell(1, right)]),
+                .children([cell(0, vstack(2.0, left)), cell(1, right)])
+                .into(),
         );
     }
     if nearby.is_empty() {
@@ -3365,6 +3443,7 @@ fn price_head(theme: &Theme, width: f64) -> View {
         .border_brush(theme.divider)
         .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
         .content(Grid::new().columns(cols).keyed_children(keyed(cells)))
+        .into()
 }
 
 /// The "佐证" cell: how many sources back the shown price, out of those that
@@ -3385,6 +3464,7 @@ fn corroboration(theme: &Theme, p: &PriceRow) -> View {
     Border::new()
         .horizontal_alignment(HorizontalAlignment::Right)
         .content(w::badge(theme, text, tone))
+        .into()
 }
 
 /// Hover text of a price row: the chosen price and every source's quote
@@ -3499,18 +3579,21 @@ pub fn prices_page(
     // Stretches with the row: a fixed 380 DIP box overflowed a narrow window
     // (the checkbox beside it is Auto-sized).
     let search_box: View = TextBox::new()
-        .text(search.query.to_string())
+        .text(search.query)
         .placeholder_text(t!("搜索模型，如 opus 4.6 或 gpt mini"))
-        .on_text_changed(ctx.callback(Msg::PriceQuery))
+        .on_text_changed(ctx.callback(|v: Rc<str>| Msg::PriceQuery(v.to_string())))
         .into();
     let only_disputed: View = CheckBox::new()
         .is_checked(search.disputed)
-        .on_is_checked_changed(ctx.callback(Msg::PriceDisputed))
+        .on_is_checked_changed(
+            ctx.callback(|v: Option<bool>| Msg::PriceDisputed(v.unwrap_or(false))),
+        )
         .content(
             TextBlock::new()
                 .text(t!("仅看有分歧的"))
                 .font_size(theme.body_size),
-        );
+        )
+        .into();
     let sync = match table.synced_at {
         Some(t) => tf!(
             "联网同步于 {} 小时前",
@@ -3547,7 +3630,8 @@ pub fn prices_page(
         Button::new()
             .is_enabled(!refresh.active)
             .on_click(ctx.callback(|_| Msg::RefreshPrices))
-            .content(t!("刷新价目")),
+            .content(t!("刷新价目"))
+            .into(),
     );
     // Errors get their own wrapping line: appended to the one-line summary a
     // long feed error was simply cut off at the card edge.
@@ -3581,7 +3665,8 @@ pub fn prices_page(
                 .grid_column(2)
                 .vertical_alignment(VerticalAlignment::Center)
                 .content(summary),
-        ));
+        ))
+        .into();
     // Errors keep their own wrapping line: appended to the summary a long
     // feed error was simply cut off.
     let controls = match refresh.error {
@@ -3723,7 +3808,8 @@ fn setting_row(
                 StackPanel::new()
                     .spacing(3.0)
                     .vertical_alignment(VerticalAlignment::Center)
-                    .keyed_children(keyed(left)),
+                    .keyed_children(keyed(left))
+                    .into(),
             ),
             Border::new()
                 .grid_column(1)
@@ -3733,8 +3819,10 @@ fn setting_row(
                         .orientation(Orientation::Horizontal)
                         .horizontal_alignment(HorizontalAlignment::Left)
                         .children([control]),
-                ),
+                )
+                .into(),
         ])
+        .into()
 }
 
 /// Font picker listing every DirectWrite family installed on the machine.
@@ -3787,6 +3875,7 @@ fn size_control(theme: &Theme, ctx: &mut ViewContext<Shell>) -> View {
         .orientation(Orientation::Horizontal)
         .spacing(12.0)
         .children([slider, readout])
+        .into()
 }
 
 /// Toggle whose On/Off caption follows the UI language — and sits *outside*
@@ -3812,22 +3901,15 @@ pub(crate) fn switch(theme: &Theme, is_on: bool, toggled: Callback<bool>) -> Vie
                 .on_toggled(toggled)
                 .width(44.0)
                 .vertical_alignment(VerticalAlignment::Center)
-                .slots([
-                    SlotView::new(
-                        ToggleSwitchSlot::OnContent,
-                        TextBlock::new().text("").font_size(theme.body_size),
-                    ),
-                    SlotView::new(
-                        ToggleSwitchSlot::OffContent,
-                        TextBlock::new().text("").font_size(theme.body_size),
-                    ),
-                ]),
+                .on_content(TextBlock::new().text("").font_size(theme.body_size))
+                .off_content(TextBlock::new().text("").font_size(theme.body_size)),
             TextBlock::new()
                 .grid_column(1)
                 .text(if is_on { t!("开") } else { t!("关") })
                 .font_size(theme.body_size)
                 .vertical_alignment(VerticalAlignment::Center),
         ))
+        .into()
 }
 
 /// A settings row whose value column gets the full width (setting_row
@@ -3865,13 +3947,16 @@ fn setting_row_wide(
                 StackPanel::new()
                     .spacing(3.0)
                     .vertical_alignment(VerticalAlignment::Center)
-                    .keyed_children(keyed(left)),
+                    .keyed_children(keyed(left))
+                    .into(),
             ),
             Border::new()
                 .grid_column(1)
                 .vertical_alignment(VerticalAlignment::Center)
-                .content(value),
+                .content(value)
+                .into(),
         ])
+        .into()
 }
 
 /// Hairline between groups inside a settings card.
@@ -3976,14 +4061,16 @@ fn share_rows(
                                     .vertical_alignment(VerticalAlignment::Center)
                                     .on_click(ctx.callback(|_| Msg::ShareNewCode))
                                     .content(t!("新配对码")),
-                            )),
+                            ))
+                            .into(),
                         subtle_text(theme, until),
                     ],
                 )
             }
             None => Button::new()
                 .on_click(ctx.callback(|_| Msg::ShareNewCode))
-                .content(t!("生成配对码")),
+                .content(t!("生成配对码"))
+                .into(),
         };
         rows.push(setting_row_wide(
             theme,
@@ -4019,42 +4106,48 @@ fn share_rows(
                 list.push(card_rule(theme));
             }
             list.push(
-                Border::new().padding(Thickness::xy(0.0, 4.0)).content(
-                    Grid::new()
-                        .columns([GridLength::STAR, GridLength::Auto])
-                        .column_spacing(16.0)
-                        .children([
-                            cell(
-                                0,
-                                vstack(
-                                    2.0,
-                                    vec![
-                                        TextBlock::new()
-                                            .text(v.name.clone())
-                                            .font_size(theme.body_size)
-                                            .text_trimming(TextTrimming::CharacterEllipsis)
-                                            .into(),
-                                        subtle_text(
-                                            theme,
-                                            tf!(
-                                                "配对于 {} · 最近访问 {}",
-                                                fmt::ts_short(Some(v.created_at)),
-                                                fmt::ts_short(v.last_seen_at)
+                Border::new()
+                    .padding(Thickness::xy(0.0, 4.0))
+                    .content(
+                        Grid::new()
+                            .columns([GridLength::STAR, GridLength::Auto])
+                            .column_spacing(16.0)
+                            .children([
+                                cell(
+                                    0,
+                                    vstack(
+                                        2.0,
+                                        vec![
+                                            TextBlock::new()
+                                                .text(v.name.clone())
+                                                .font_size(theme.body_size)
+                                                .text_trimming(TextTrimming::CharacterEllipsis)
+                                                .into(),
+                                            subtle_text(
+                                                theme,
+                                                tf!(
+                                                    "配对于 {} · 最近访问 {}",
+                                                    fmt::ts_short(Some(v.created_at)),
+                                                    fmt::ts_short(v.last_seen_at)
+                                                ),
                                             ),
-                                        ),
-                                    ],
+                                        ],
+                                    ),
                                 ),
-                            ),
-                            Border::new()
-                                .grid_column(1)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .content(
-                                    Button::new()
-                                        .on_click(ctx.callback(move |_| Msg::Revoke(id.clone())))
-                                        .content(t!("撤销")),
-                                ),
-                        ]),
-                ),
+                                Border::new()
+                                    .grid_column(1)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .content(
+                                        Button::new()
+                                            .on_click(
+                                                ctx.callback(move |_| Msg::Revoke(id.clone())),
+                                            )
+                                            .content(t!("撤销")),
+                                    )
+                                    .into(),
+                            ]),
+                    )
+                    .into(),
             );
         }
         rows.push(vstack(6.0, list));
@@ -4075,7 +4168,7 @@ fn release_notes_link(rel: &Release) -> Option<View> {
     HyperlinkButton::new()
         .navigate_uri(rel.html_url.clone())
         .ok()
-        .map(|b| b.content(t!("查看更新说明")))
+        .map(|b| b.content(t!("查看更新说明")).into())
 }
 
 fn update_status_text(state: &UpdateState) -> String {
@@ -4136,7 +4229,8 @@ fn update_status_row(
         Button::new()
             .is_enabled(!busy)
             .on_click(ctx.callback(|_| Msg::CheckUpdate { manual: true }))
-            .content(t!("立即检查")),
+            .content(t!("立即检查"))
+            .into(),
     );
     if let UpdateState::Available(rel) = state {
         if let Some(e) = error {
@@ -4155,7 +4249,8 @@ fn update_status_row(
         controls.push(
             Button::new()
                 .on_click(ctx.callback(|_| Msg::StartUpdate))
-                .content(update_action_label(error)),
+                .content(update_action_label(error))
+                .into(),
         );
         controls.extend(release_notes_link(rel));
     }
@@ -4167,7 +4262,8 @@ fn update_status_row(
             .orientation(Orientation::Horizontal)
             .spacing(12.0)
             .vertical_alignment(VerticalAlignment::Center)
-            .keyed_children(keyed(controls)),
+            .keyed_children(keyed(controls))
+            .into(),
     )
 }
 
@@ -4194,14 +4290,16 @@ pub fn update_banner(
         actions.push(
             Button::new()
                 .on_click(ctx.callback(|_| Msg::StartUpdate))
-                .content(update_action_label(error)),
+                .content(update_action_label(error))
+                .into(),
         );
         actions.extend(release_notes_link(rel));
     }
     actions.push(
         Button::new()
             .on_click(ctx.callback(|_| Msg::DismissUpdateBanner))
-            .content(SymbolIcon::new().symbol(Symbol::Cancel)),
+            .content(SymbolIcon::new().symbol(Symbol::Cancel))
+            .into(),
     );
     // A grid, not a horizontal stack: inside a stack the error text measured at
     // its full width, so a long message pushed the update buttons out of the
@@ -4210,7 +4308,8 @@ pub fn update_banner(
         Border::new()
             .grid_column(0)
             .vertical_alignment(VerticalAlignment::Center)
-            .content(SymbolIcon::new().symbol(Symbol::Download)),
+            .content(SymbolIcon::new().symbol(Symbol::Download))
+            .into(),
         Border::new()
             .grid_column(1)
             .vertical_alignment(VerticalAlignment::Center)
@@ -4220,7 +4319,8 @@ pub fn update_banner(
                     .font_size(theme.body_size)
                     .font_weight(FontWeight::SEMI_BOLD)
                     .vertical_alignment(VerticalAlignment::Center),
-            ),
+            )
+            .into(),
     ];
     if let Some(e) = error.filter(|_| matches!(state, UpdateState::Available(_))) {
         left.push(
@@ -4234,7 +4334,8 @@ pub fn update_banner(
                         .foreground(theme.danger)
                         .text_trimming(TextTrimming::CharacterEllipsis)
                         .vertical_alignment(VerticalAlignment::Center),
-                ),
+                )
+                .into(),
         );
     }
     let left_grid = Grid::new()
@@ -4265,20 +4366,24 @@ pub fn update_banner(
                         0,
                         Border::new()
                             .vertical_alignment(VerticalAlignment::Center)
-                            .content(left_grid),
+                            .content(left_grid)
+                            .into(),
                     ),
                     cell(
                         1,
                         StackPanel::new()
                             .orientation(Orientation::Horizontal)
                             .spacing(8.0)
-                            .keyed_children(keyed(actions)),
+                            .keyed_children(keyed(actions))
+                            .into(),
                     ),
                 ]),
-        );
+        )
+        .into();
     Grid::new()
         .margin(Thickness::new(24.0, 8.0, 24.0, 0.0))
         .children([banner_base, banner_bg, banner_frame])
+        .into()
 }
 
 /// Shell state the Settings page renders besides `UiConfig`.
@@ -4438,7 +4543,8 @@ pub fn settings_page(
                 t!("正在同步…")
             } else {
                 t!("立即同步")
-            }),
+            })
+            .into(),
     ];
     if let Some(error) = args.fx_error {
         fx_content.push(
@@ -4704,7 +4810,7 @@ mod tests {
         );
         // Pixel widths scale with the font; the star column stays a star.
         let (wide, _) = plan_layout::<9>(DETAIL_PLANS[1], 2.0);
-        assert!(matches!(wide[0], GridLength::Pixel(w) if (w - 168.0).abs() < 1e-9));
+        assert_eq!(wide[0], GridLength::Pixel(168.0));
         assert_eq!(wide[2], GridLength::STAR);
     }
 

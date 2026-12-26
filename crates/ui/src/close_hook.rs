@@ -83,7 +83,7 @@ unsafe extern "system" fn close_proc(
                 }
                 SENDER.with(|s| {
                     if let Some(sender) = &*s.borrow() {
-                        sender.send(Msg::CloseRequested);
+                        let _ = sender.send(Msg::CloseRequested);
                     }
                 });
                 0 // swallow — the window stays
@@ -107,7 +107,7 @@ unsafe extern "system" fn close_proc(
                     if LAST_VISIBLE.with(|v| v.replace(Some(visible))) != Some(visible) {
                         SENDER.with(|s| {
                             if let Some(sender) = &*s.borrow() {
-                                sender.send(Msg::WindowVisible(visible));
+                                let _ = sender.send(Msg::WindowVisible(visible));
                             }
                         });
                     }

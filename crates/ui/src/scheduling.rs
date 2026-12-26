@@ -5,6 +5,7 @@ use globaltokentracker_core::scheduler::{
     self as model, EdgeKind, Route, Settings, Snapshot, Workflow,
 };
 use serde_json::{Value, json};
+use std::rc::Rc;
 use windows_reactor::*;
 
 /// Sub-pages, in SelectorBar order: (state id, label).
@@ -1720,7 +1721,8 @@ fn glyph_button(
                 .font_size(theme.body_size + 1.0)
                 .horizontal_alignment(HorizontalAlignment::Center)
                 .vertical_alignment(VerticalAlignment::Center),
-        );
+        )
+        .into();
     if tip.trim().is_empty() {
         b
     } else {
@@ -1738,7 +1740,8 @@ fn small_button(
     let b: View = Button::new()
         .min_height(32.0)
         .on_click(ctx.callback(move |_| Msg::Scheduling(action())))
-        .content(label);
+        .content(label)
+        .into();
     if tip.trim().is_empty() {
         b
     } else {
@@ -1752,6 +1755,7 @@ fn vstack(spacing: f64, children: Vec<View>) -> View {
         .orientation(Orientation::Vertical)
         .spacing(spacing)
         .keyed_children(crate::pages::keyed(children))
+        .into()
 }
 
 /// Puts `v` at its cell's right edge. Horizontal alignment alone does not move
@@ -1771,9 +1775,11 @@ fn right_cell(col: i32, v: impl Into<View>) -> View {
                     Border::new()
                         .grid_column(1)
                         .vertical_alignment(VerticalAlignment::Center)
-                        .content(v.into()),
+                        .content(v.into())
+                        .into(),
                 ]),
         )
+        .into()
 }
 
 /// A table cell that centers on its row; `align` places the content inside the
@@ -1783,6 +1789,7 @@ fn tcell_at(col: i32, align: HorizontalAlignment, v: impl Into<View>) -> View {
         .grid_column(col)
         .vertical_alignment(VerticalAlignment::Center)
         .content(Border::new().horizontal_alignment(align).content(v.into()))
+        .into()
 }
 
 /// A table cell that centers on its row and fills the column.
@@ -1797,6 +1804,7 @@ fn rcell(col: i32, row: i32, v: impl Into<View>) -> View {
         .grid_row(row)
         .vertical_alignment(VerticalAlignment::Center)
         .content(v.into())
+        .into()
 }
 
 /// Header row of a card-wide table; `cols` must match the body rows and each
@@ -1855,6 +1863,7 @@ fn label_actions(label: String, actions: Vec<View>) -> View {
                 ),
             right_cell(1, row(actions)),
         ))
+        .into()
 }
 
 fn help_for(label: &str) -> &'static str {
@@ -1887,7 +1896,7 @@ fn help_for(label: &str) -> &'static str {
         _ => "",
     }
 }
-fn secondary(text: impl Into<String>) -> View {
+fn secondary(text: impl AsRef<str>) -> View {
     TextBlock::new()
         .text(text)
         .font_size(12.0)
@@ -1902,7 +1911,8 @@ fn button(label: &str, action: impl Fn() -> Action + 'static, ctx: &ViewContext<
         .min_height(36.0)
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .on_click(ctx.callback(move |_| Msg::Scheduling(action())))
-        .content(label);
+        .content(label)
+        .into();
     match help_for(label) {
         "" => b,
         tip => b.tooltip(tip),
@@ -1939,7 +1949,7 @@ fn command(
                         .width(16.0)
                         .height(16.0)
                         .vertical_alignment(VerticalAlignment::Center)
-                        .slot(ViewboxSlot::Child, SymbolIcon::new().symbol(icon)),
+                        .content(SymbolIcon::new().symbol(icon)),
                     Border::new()
                         .grid_column(1)
                         .vertical_alignment(VerticalAlignment::Center)
@@ -1964,7 +1974,11 @@ fn drop_menu(label: &str, entries: Vec<Option<(&str, bool)>>, ctx: &ViewContext<
         .content(TextBlock::new().text(label))
         .menu(Menu::new(
             items,
-            ctx.callback(|label: String| Msg::Scheduling(Action::MenuPick(label))),
+            ctx.callback(|key: Key| {
+                Msg::Scheduling(Action::MenuPick(
+                    key.as_str().unwrap_or_default().to_string(),
+                ))
+            }),
         ))
 }
 
@@ -2211,7 +2225,8 @@ fn node_menu(state: &State, theme: &Theme, max_height: f64, ctx: &ViewContext<Sh
                             .text_wrapping(TextWrapping::Wrap)
                             .into(),
                     ],
-                )),
+                ))
+                .into(),
         );
         let mut offered: Vec<&str> = EFFORT_PRESETS.iter().map(|(key, _)| *key).collect();
         offered.extend(state.draft.effort_presets.iter().map(String::as_str));
@@ -2259,19 +2274,23 @@ fn node_menu(state: &State, theme: &Theme, max_height: f64, ctx: &ViewContext<Sh
                             .columns([GridLength::STAR, GridLength::Auto])
                             .column_spacing(8.0)
                             .children((
-                                TextBox::new()
-                                    .placeholder_text("自定义程度，如 ultra")
-                                    .min_height(32.0)
-                                    .text(state.effort_draft.clone())
-                                    .on_text_changed(ctx.callback(|v: String| {
-                                        Msg::Scheduling(Action::EffortDraft(v))
-                                    }))
+                                Border::new()
                                     .on_lost_focus(
                                         ctx.callback(|_| Msg::Scheduling(Action::CommitFields)),
+                                    )
+                                    .content(
+                                        TextBox::new()
+                                            .placeholder_text("自定义程度，如 ultra")
+                                            .min_height(32.0)
+                                            .text(state.effort_draft.clone())
+                                            .on_text_changed(ctx.callback(|v: Rc<str>| {
+                                                Msg::Scheduling(Action::EffortDraft(v.to_string()))
+                                            })),
                                     ),
                                 button("添加", || Action::ApplyEffortDraft, ctx),
                             )),
-                    ),
+                    )
+                    .into(),
             );
         }
         if !current.is_empty() {
@@ -2303,7 +2322,8 @@ fn node_menu(state: &State, theme: &Theme, max_height: f64, ctx: &ViewContext<Sh
                         .text_trimming(TextTrimming::CharacterEllipsis)
                         .into(),
                 ],
-            )),
+            ))
+            .into(),
         separator(),
         command(
             Symbol::Edit,
@@ -2367,6 +2387,7 @@ fn node_menu(state: &State, theme: &Theme, max_height: f64, ctx: &ViewContext<Sh
                         .foreground(theme.warn)
                         .text_wrapping(TextWrapping::Wrap),
                 )
+                .into()
         } else if effort_missing {
             Border::new()
                 .padding(Thickness::new(39.0, 0.0, 8.0, 4.0))
@@ -2377,6 +2398,7 @@ fn node_menu(state: &State, theme: &Theme, max_height: f64, ctx: &ViewContext<Sh
                         .foreground(theme.warn)
                         .text_wrapping(TextWrapping::Wrap),
                 )
+                .into()
         } else {
             Border::new().into()
         },
@@ -2455,7 +2477,6 @@ fn node_menu(state: &State, theme: &Theme, max_height: f64, ctx: &ViewContext<Sh
         .unwrap_or(Brush::Theme(ThemeBrush::SolidBackground));
     Grid::new()
         .width(NODE_MENU_W)
-        .exit_transition(ExitTransition::fade(std::time::Duration::from_millis(120)))
         .children([
             Border::new()
                 .background(base)
@@ -2480,8 +2501,10 @@ fn node_menu(state: &State, theme: &Theme, max_height: f64, ctx: &ViewContext<Sh
                                 .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
                                 .keyed_children(crate::pages::keyed(items)),
                         ),
-                ),
+                )
+                .into(),
         ])
+        .into()
 }
 /// The workflow's numeric settings and their accepted ranges (rounds as in
 /// core's graph protocol; budget and concurrency are capped by the router's
@@ -2554,19 +2577,20 @@ fn numeric_line(
     // focus the moment the box became invalid (e.g. right after clearing).
     vstack(
         4.0,
-        vec![
-            input,
-            TextBlock::new()
+        vec![input, {
+            let mut warning = TextBlock::new()
                 .text(
                     hint.as_ref()
                         .map_or_else(String::new, |h| format!("{h}；当前仍沿用 {current}")),
                 )
                 .font_size(theme.label_size)
                 .foreground(theme.danger)
-                .text_wrapping(TextWrapping::Wrap)
-                .height(if hint.is_some() { None } else { Some(0.0) })
-                .into(),
-        ],
+                .text_wrapping(TextWrapping::Wrap);
+            if hint.is_none() {
+                warning = warning.height(0.0);
+            }
+            warning.into()
+        }],
     )
 }
 
@@ -2604,23 +2628,30 @@ fn line(
 ) -> View {
     let mut children: Vec<View> = vec![
         TextBlock::new().text(label).into(),
-        TextBox::new()
-            .accepts_return(
-                label.contains("提示词")
-                    || label.contains("职责")
-                    || label.contains("材料")
-                    || label.contains("JSON")
-                    || label.contains("逐行"),
-            )
-            .min_height(if label.contains("JSON") { 140.0 } else { 32.0 })
-            // Never a sliver: a TextBox with no width in a horizontal stack
-            // collapsed to the control's minimum.
-            .min_width(120.0)
-            .text(value)
-            .on_text_changed(ctx.callback(move |v| Msg::Scheduling(action(v))))
-            // Clicking away settles the field: a finished value commits, an
-            // unfinished numeric draft stops waiting (see CommitFields).
+        // Clicking away settles the field: a finished value commits, an
+        // unfinished numeric draft stops waiting (see CommitFields). 0.101 moved
+        // focus events off TextBox, so the wrapper Border catches the bubbled
+        // LostFocus instead.
+        Border::new()
             .on_lost_focus(ctx.callback(|_| Msg::Scheduling(Action::CommitFields)))
+            .content(
+                TextBox::new()
+                    .accepts_return(
+                        label.contains("提示词")
+                            || label.contains("职责")
+                            || label.contains("材料")
+                            || label.contains("JSON")
+                            || label.contains("逐行"),
+                    )
+                    .min_height(if label.contains("JSON") { 140.0 } else { 32.0 })
+                    // Never a sliver: a TextBox with no width in a horizontal
+                    // stack collapsed to the control's minimum.
+                    .min_width(120.0)
+                    .text(value)
+                    .on_text_changed(
+                        ctx.callback(move |v: Rc<str>| Msg::Scheduling(action(v.to_string()))),
+                    ),
+            )
             .into(),
     ];
     // Only fields that have help render the line: a zero-height stand-in still
@@ -2632,6 +2663,7 @@ fn line(
     StackPanel::new()
         .spacing(4.0)
         .keyed_children(crate::pages::keyed(children))
+        .into()
 }
 /// Collapsible inspector group. Deliberately not a native `Expander`: that
 /// control measures its content at the content's own width and centres it
@@ -2670,17 +2702,19 @@ fn section(
                         ),
                 )),
         );
-    let mut rows: Vec<View> = vec![head];
+    let mut rows: Vec<View> = vec![head.into()];
     if open {
         rows.push(
             StackPanel::new()
                 .spacing(10.0)
-                .keyed_children(crate::pages::keyed(items)),
+                .keyed_children(crate::pages::keyed(items))
+                .into(),
         );
     }
     StackPanel::new()
         .spacing(8.0)
         .keyed_children(crate::pages::keyed(rows))
+        .into()
 }
 fn row(children: Vec<View>) -> View {
     StackPanel::new()
@@ -2694,6 +2728,7 @@ fn row(children: Vec<View>) -> View {
                     .content(child),
             )
         }))
+        .into()
 }
 
 /// Sub-page switcher. A SelectorBar on every sub-page (it used to be hidden in
@@ -2701,22 +2736,20 @@ fn row(children: Vec<View>) -> View {
 /// actions rather than "where am I").
 fn tab_bar(state: &State, ctx: &ViewContext<Shell>) -> View {
     SelectorBar::new()
-        .on_selected_text_changed(
-            ctx.callback(|t: Option<String>| {
-                Msg::Scheduling(Action::TabNamed(t.unwrap_or_default()))
-            }),
-        )
-        .collection_slot(
-            SelectorBarSlot::Items,
-            TABS.iter().map(|(id, label)| {
-                KeyedView::new(
-                    *id,
-                    SelectorBarItem::new()
-                        .text(*label)
-                        .is_selected(state.tab == *id),
-                )
-            }),
-        )
+        .on_selected_text_changed(ctx.callback(|t: Option<Rc<str>>| {
+            Msg::Scheduling(Action::TabNamed(
+                t.map(|t| t.to_string()).unwrap_or_default(),
+            ))
+        }))
+        .keyed_items(TABS.iter().map(|(id, label)| {
+            KeyedView::new(
+                *id,
+                SelectorBarItem::new()
+                    .text(*label)
+                    .is_selected(state.tab == *id),
+            )
+        }))
+        .into()
 }
 
 /// Top band shared by all three sub-pages: switcher on the left; sync state,
@@ -2763,6 +2796,7 @@ fn page_band(state: &State, theme: &Theme, ctx: &ViewContext<Shell>) -> View {
                     more_menu(state, ctx),
                 ])),
         ))
+        .into()
 }
 
 /// Service errors as a WinUI InfoBar, directly under the band on every
@@ -2959,9 +2993,9 @@ pub fn page(state: &State, theme: &Theme, ctx: &mut ViewContext<Shell>) -> Vec<V
                                     .min_height(32.0)
                                     .min_width(240.0)
                                     .text(state.query.clone())
-                                    .on_text_changed(
-                                        ctx.callback(|v: String| Msg::Scheduling(Action::Query(v))),
-                                    ),
+                                    .on_text_changed(ctx.callback(|v: Rc<str>| {
+                                        Msg::Scheduling(Action::Query(v.to_string()))
+                                    })),
                             ),
                             rcell(
                                 1,
@@ -2969,12 +3003,13 @@ pub fn page(state: &State, theme: &Theme, ctx: &mut ViewContext<Shell>) -> Vec<V
                                 TextBox::new()
                                     .min_height(32.0)
                                     .text(state.ttl.clone())
-                                    .on_text_changed(
-                                        ctx.callback(|v: String| Msg::Scheduling(Action::Ttl(v))),
-                                    ),
+                                    .on_text_changed(ctx.callback(|v: Rc<str>| {
+                                        Msg::Scheduling(Action::Ttl(v.to_string()))
+                                    })),
                             ),
                         ]),
-                ),
+                )
+                .into(),
             table_head(
                 theme,
                 route_cols.clone(),
@@ -3072,14 +3107,15 @@ pub fn page(state: &State, theme: &Theme, ctx: &mut ViewContext<Shell>) -> Vec<V
                         || Action::Palette(1),
                         ctx,
                     ),
-                ])),
+                ]))
+                .into(),
         );
         route_rows.push(
             Border::new()
                 .padding(Thickness::new(0.0, 6.0, 0.0, 4.0))
                 .content(secondary(
                     "扫描只读取模型目录；生成检测会产生少量用量，监工可按工作流选择，遵守共享探针预算。列表可见不代表已验证可用。",
-                )),
+                )).into(),
         );
         blocks.push(w::section(
             theme,
@@ -3201,6 +3237,7 @@ fn uniform_grid(cols: usize, spacing: f64, views: Vec<View>) -> View {
                     .content(v),
             )
         }))
+        .into()
 }
 
 fn profiles_blocks(
@@ -3220,6 +3257,7 @@ fn profiles_blocks(
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .on_click(ctx.callback(move |_| Msg::Scheduling(Action::CallPreset(index))))
                 .content(p["title"].as_str().unwrap_or("预设"))
+                .into()
         })
         .collect();
     let mut preset_card: Vec<View> = vec![secondary(
@@ -3253,7 +3291,8 @@ fn profiles_blocks(
                     ),
                     Border::new()
                         .horizontal_alignment(HorizontalAlignment::Right)
-                        .content(button("应用到待保存设置", || Action::ApplyProfile, ctx)),
+                        .content(button("应用到待保存设置", || Action::ApplyProfile, ctx))
+                        .into(),
                 ],
             ),
         )],
@@ -3292,11 +3331,12 @@ fn icon_label(icon: Symbol, label: &str) -> View {
                 .width(16.0)
                 .height(16.0)
                 .vertical_alignment(VerticalAlignment::Center)
-                .slot(ViewboxSlot::Child, SymbolIcon::new().symbol(icon)),
+                .content(SymbolIcon::new().symbol(icon)),
             TextBlock::new()
                 .text(label)
                 .vertical_alignment(VerticalAlignment::Center),
         ))
+        .into()
 }
 
 fn workspace_view(state: &State, theme: &Theme, ctx: &mut ViewContext<Shell>) -> View {
@@ -3358,49 +3398,52 @@ fn workspace_view(state: &State, theme: &Theme, ctx: &mut ViewContext<Shell>) ->
         ));
     // ---- 模型库：搜索与翻页在左，画布概况在右 ----
     let pages = state.routes().len().saturating_sub(1) / state.palette_page_size() + 1;
-    let library_bar = Grid::new()
-        .columns([GridLength::STAR, GridLength::Auto])
-        .column_spacing(16.0)
-        .children((
-            Border::new()
-                .vertical_alignment(VerticalAlignment::Center)
-                .content(row(vec![
-                    TextBox::new()
-                        .placeholder_text("搜索模型库（模型或来源）")
-                        .text(&state.query)
-                        .width(240.0)
-                        .min_height(32.0)
-                        .on_text_changed(ctx.callback(|v| Msg::Scheduling(Action::Query(v))))
-                        .into(),
-                    glyph_button(theme, "‹", "上一页模型", || Action::Palette(-1), ctx),
-                    TextBlock::new()
-                        .text(format!("{} / {pages}", state.palette + 1))
-                        .font_size(theme.label_size)
-                        .foreground(theme.subtle)
-                        .min_width(44.0)
-                        .horizontal_alignment(HorizontalAlignment::Center)
-                        .into(),
-                    glyph_button(theme, "›", "下一页模型", || Action::Palette(1), ctx),
-                ])),
-            Border::new()
-                .grid_column(1)
-                .vertical_alignment(VerticalAlignment::Center)
-                .content(
-                    TextBlock::new()
-                        .text(format!(
-                            "{} 个节点 · 缩放 {:.0}%{}",
-                            state.workflow().map_or(0, |w| w.nodes.len()),
-                            state.zoom * 100.0,
-                            match (state.connect_mode, state.pan_tool) {
-                                (_, true) => " · 平移工具",
-                                (true, false) => " · 连线模式",
-                                (false, false) => " · 移动模式",
-                            }
-                        ))
-                        .font_size(theme.label_size)
-                        .foreground(theme.subtle),
-                ),
-        ));
+    let library_bar =
+        Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto])
+            .column_spacing(16.0)
+            .children((
+                Border::new()
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .content(row(vec![
+                        TextBox::new()
+                            .placeholder_text("搜索模型库（模型或来源）")
+                            .text(&state.query)
+                            .width(240.0)
+                            .min_height(32.0)
+                            .on_text_changed(ctx.callback(|v: Rc<str>| {
+                                Msg::Scheduling(Action::Query(v.to_string()))
+                            }))
+                            .into(),
+                        glyph_button(theme, "‹", "上一页模型", || Action::Palette(-1), ctx),
+                        TextBlock::new()
+                            .text(format!("{} / {pages}", state.palette + 1))
+                            .font_size(theme.label_size)
+                            .foreground(theme.subtle)
+                            .min_width(44.0)
+                            .horizontal_alignment(HorizontalAlignment::Center)
+                            .into(),
+                        glyph_button(theme, "›", "下一页模型", || Action::Palette(1), ctx),
+                    ])),
+                Border::new()
+                    .grid_column(1)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .content(
+                        TextBlock::new()
+                            .text(format!(
+                                "{} 个节点 · 缩放 {:.0}%{}",
+                                state.workflow().map_or(0, |w| w.nodes.len()),
+                                state.zoom * 100.0,
+                                match (state.connect_mode, state.pan_tool) {
+                                    (_, true) => " · 平移工具",
+                                    (true, false) => " · 连线模式",
+                                    (false, false) => " · 移动模式",
+                                }
+                            ))
+                            .font_size(theme.label_size)
+                            .foreground(theme.subtle),
+                    ),
+            ));
     let side = state.show_node_details || state.show_params;
     let body = Grid::new()
         .columns([
@@ -3450,6 +3493,7 @@ fn workspace_view(state: &State, theme: &Theme, ctx: &mut ViewContext<Shell>) ->
                         button("取消选择", || Action::ClearSelection, ctx),
                     ])),
             ))
+            .into()
     } else if let Some(reason) = reason {
         InfoBar::new()
             .severity(InfoBarSeverity::Informational)
@@ -3489,13 +3533,13 @@ fn workspace_view(state: &State, theme: &Theme, ctx: &mut ViewContext<Shell>) ->
                 .into(),
         );
     }
-    top.push(flow_bar);
-    top.push(library_bar);
+    top.push(flow_bar.into());
+    top.push(library_bar.into());
     let toolbar = vstack(10.0, top);
     // Only the rows that have content: an empty Auto row still paid the grid's
     // row spacing. With the run pane open and nothing selected the status row
     // steps aside (the pane repeats the reason) so the canvas keeps its height.
-    let mut rows: Vec<(&str, View)> = vec![("body", body)];
+    let mut rows: Vec<(&str, View)> = vec![("body", body.into())];
     if !state.show_run || selected.is_some() {
         rows.push(("status", status));
     }
@@ -3552,6 +3596,7 @@ fn workspace_view(state: &State, theme: &Theme, ctx: &mut ViewContext<Shell>) ->
         .rows([GridLength::Auto, GridLength::STAR])
         .row_spacing(10.0)
         .keyed_children(layers)
+        .into()
 }
 
 /// Title row of a side/bottom pane: title (+ optional caption) left, a
@@ -3591,9 +3636,9 @@ fn pane_head(
                 ),
         ));
     if caption.is_empty() {
-        head
+        head.into()
     } else {
-        vstack(4.0, vec![head, secondary(caption)])
+        vstack(4.0, vec![head.into(), secondary(caption)])
     }
 }
 
@@ -3615,7 +3660,7 @@ fn run_panel(state: &State, theme: &Theme, ctx: &ViewContext<Shell>) -> View {
         || Action::ToggleRun,
         ctx,
     );
-    let mut blocks = vec![
+    let mut blocks: Vec<View> = vec![
         Grid::new()
             .columns([GridLength::Pixel(220.0), GridLength::STAR])
             .column_spacing(16.0)
@@ -3637,7 +3682,8 @@ fn run_panel(state: &State, theme: &Theme, ctx: &ViewContext<Shell>) -> View {
                         Action::Input,
                         ctx,
                     )),
-            )),
+            ))
+            .into(),
         w::ruled_row(
             theme,
             label_actions(
@@ -3743,19 +3789,22 @@ fn run_panel(state: &State, theme: &Theme, ctx: &ViewContext<Shell>) -> View {
     // made clicks on 收起 land in the wide input field instead.
     w::card(
         theme,
-        StackPanel::new().spacing(8.0).children((
-            head,
-            ScrollViewer::new()
-                .height(170.0)
-                .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-                .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-                .content(
-                    StackPanel::new()
-                        .margin(Thickness::new(0.0, 0.0, 12.0, 0.0))
-                        .spacing(10.0)
-                        .keyed_children(crate::pages::keyed(blocks)),
-                ),
-        )),
+        StackPanel::new()
+            .spacing(8.0)
+            .children((
+                head,
+                ScrollViewer::new()
+                    .height(170.0)
+                    .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                    .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                    .content(
+                        StackPanel::new()
+                            .margin(Thickness::new(0.0, 0.0, 12.0, 0.0))
+                            .spacing(10.0)
+                            .keyed_children(crate::pages::keyed(blocks)),
+                    ),
+            ))
+            .into(),
     )
 }
 
@@ -3814,7 +3863,8 @@ fn inspector(state: &State, theme: &Theme, ctx: &ViewContext<Shell>) -> View {
                                 Action::Parallel,
                                 ctx,
                             )),
-                    )),
+                    ))
+                    .into(),
             );
         }
         // The supervision switch itself moved into the Codex mother node's
@@ -4026,7 +4076,8 @@ fn inspector(state: &State, theme: &Theme, ctx: &ViewContext<Shell>) -> View {
                     .margin(Thickness::new(0.0, 0.0, 12.0, 0.0))
                     .spacing(12.0)
                     .keyed_children(crate::pages::keyed(blocks)),
-            ),
+            )
+            .into(),
     )
 }
 
@@ -4365,15 +4416,16 @@ fn canvas(state: &State, theme: &Theme, ctx: &ViewContext<Shell>) -> View {
     let draw = move |c: &windows_canvas::DrawContext<'_>| {
         use windows_canvas::{
             CapStyle, Ellipse, LineJoin, PathBuilder, Rect, RoundedRect, StrokeStyleBuilder,
-            TextAlignment, TextFormat, Vector2, WordWrapping,
+            Vector2,
         };
+        use windows_text::{TextAlignment, TextFormat, WordWrapping};
         viewport.set((f64::from(c.width), f64::from(c.height)));
         c.clear(bg);
-        let text = TextFormat::new(&family, 12.0)?;
+        let text = TextFormat::new(&family, 12.0);
         // Status band: one line high — wrapping stacked a second line past
         // the node edge, so band text never wraps (it just trims instead).
-        let band = TextFormat::new(&family, 12.0)?.with_word_wrapping(WordWrapping::NoWrap);
-        let tail = TextFormat::new(&family, 12.0)?
+        let band = TextFormat::new(&family, 12.0).with_word_wrapping(WordWrapping::NoWrap);
+        let tail = TextFormat::new(&family, 12.0)
             .with_alignment(TextAlignment::Trailing)
             .with_word_wrapping(WordWrapping::NoWrap);
         let brush = c.create_solid_brush(ink)?;
@@ -4737,7 +4789,7 @@ fn canvas(state: &State, theme: &Theme, ctx: &ViewContext<Shell>) -> View {
         // Two fixed lines per 42 DIP row — model, then its source — instead of
         // "source / model" wrapping onto a second line only when long, which
         // left single-line rows top-heavy and the list's rhythm uneven.
-        let small = TextFormat::new(&family, 11.0)?.with_word_wrapping(WordWrapping::NoWrap);
+        let small = TextFormat::new(&family, 11.0).with_word_wrapping(WordWrapping::NoWrap);
         let faint = c.create_solid_brush(windows_canvas::ColorF {
             a: ink.a * 0.7,
             ..ink
@@ -4802,9 +4854,9 @@ fn canvas(state: &State, theme: &Theme, ctx: &ViewContext<Shell>) -> View {
         Ok(())
     };
     let painting = if animate {
-        windows_canvas::animated_canvas(draw)
+        crate::gpu_device::shared_animated_canvas(draw)
     } else {
-        windows_canvas::canvas_invalidated(&state.inv, draw)
+        crate::gpu_device::shared_canvas(&state.inv, draw)
     };
     Border::new()
         .background(Brush::Solid(Color::argb(0, 0, 0, 0)))
@@ -4816,6 +4868,7 @@ fn canvas(state: &State, theme: &Theme, ctx: &ViewContext<Shell>) -> View {
         .on_pointer_capture_lost(ctx.callback(|_| Msg::Scheduling(Action::CaptureLost)))
         .on_pointer_canceled(ctx.callback(|_| Msg::Scheduling(Action::StopDrag)))
         .content(painting)
+        .into()
 }
 
 #[cfg(test)]

@@ -104,13 +104,13 @@ impl LayerHost {
                     let Some(sprite) = made else {
                         return;
                     };
-                    let raw = sprite.as_raw();
+                    let raw = sprite.host_visual();
                     // A fresh binding → forget the old visual, attach again.
                     *h.st.borrow_mut() = HostState {
                         sprite: Some(sprite),
                         visual: None,
                     };
-                    let bound = h.r.request_set_child_visual(Some(raw.into()), |res| {
+                    let bound = h.r.request_set_child_visual(Some(raw), |res| {
                         if let Err(e) = res {
                             diag!("[gpu] set_child_visual failed: {e:?}");
                         }
