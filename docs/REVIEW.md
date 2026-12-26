@@ -2447,3 +2447,34 @@
 - **取舍**：全部按 clippy 建议做等价改写，不加 `#[allow]`；`peer/pairing.rs` 属安全敏感路径，改写只把 `if/else false` 换成短路 `&&`，控制流与副作用时机不变。另一可选方案是在工作流或 `rust-toolchain.toml` 钉住 1.100.x，本次未采用（避免掩盖新 lint）。
 - **实测对比与全量验证**：`cargo +1.101.0 fmt --all -- --check` exit 0；`cargo +1.101.0 clippy --workspace --all-targets --locked -- -D warnings` **exit 0**（仅 2 条既存 manifest 告警）；`cargo +1.101.0 test --workspace --locked --no-fail-fast` 与默认 1.100.1 结果一致（ui `42 passed`、core `147 passed / 12 failed`、cli `3+6`、ffi `1`、setup `5`；12 项 `peer::tests::*` 仍为本机 external interface 禁用导致的既存环境性失败）。
 - **边界**：本机无法运行 `peer::tests`（外部接口禁用），`pairing.rs` 的改写由远端 macOS/Windows 单测门禁验证；改写只涉及 `Option` 构造与短路布尔，不触碰任何聚合数值。
+
+## S198 历史页表格改扑克牌卡片与牌堆展开（2026-12-26）
+
+- **动机**：历史页的模型展示原先是虚拟化表格，用户要求改成「扑克牌」卡片（可滚动），归并的模型以「牌堆」呈现并可点击展开查看各写法；同时要求对页面文字/控件对齐做深度审计，并按属性分头审查。
+- **范围**（`crates/ui/src/pages/history.rs` 大改、`main.rs`、`i18n.rs`）：
+  - 卡片网格：统一尺寸竖版卡（`CARD_W=216`/`CARD_H=288`），列宽按**牌堆外框**（卡 + 后牌步进）计算，固定像素列 + 整体居中；每页 = 列数 × 3 行（卡片网格在本栈无法虚拟化，用分页锁住每帧构建量），外层 `CARD_VIEWPORT=620` 限高滚动区保证详情卡留在屏内。
+  - 牌堆：前牌 + 2 层错位后牌；**展开 = 同尺寸交叉淡入淡出**（两层常驻、只改 `opacity`/`scale`，带 `opacity_transition`/`scale_transition` 220ms，并按系统「动画效果」开关降级），**布局零变化**——这是「展开无位置跳变」的根因修复。
+  - 扇形面：列出各写法（名称/事件数/未计价 `⚠` 前缀），超过 `FAN_MAX=4` 提示「其余 N 种写法见详情卡」；「收起」按钮仅在展开态挂载。
+  - 排序：控制条第二行的排序 `SelectorBar` + 36×36 方向按钮（重选同一 chip 不触发 `SelectionChanged`，方向按钮才是翻转入口）；Cross 维度隐藏「最后活跃日」（该维度无时间戳，会静默回落费用序）。
+  - 交互：牌堆单元**单一事件源**（外层容器），卡片/扇形面被动——修复前容器与前牌各挂一个 handler，一次点击触发两条 `HistoryDeck` 导致「展开后立刻收起」。
+- **对齐与口径审计（6 个属性审查代理：视觉对齐 / 交互可用性 / 数据正确性 / 渲染预算 / 可访问性与 i18n / 回归安全）**，已修：
+  - 牌堆后牌偏移被单元格居中吃掉（只露 3/6 DIP）→ 三层统一 Left/Top + 单元格同尺寸；
+  - 扇形面写法名被未计价徽标挤到 ~46 DIP → 徽标改为数值前的 `⚠`；
+  - 控制条 5 列在窄窗口横向溢出 → 拆成两行；
+  - 占比重复三处 → 只留角标 + 进度条；
+  - 「活跃天」对无时间戳行显示伪造的 0 → 显示 `—`；卡片「总 token」与 KPI 口径统一（含缓存写）；
+  - 归并口径从 `config.smart_merge` 改为 `vm.merge_on`（后台重折期间不再与配置不一致）；
+  - 选中解析不再为每行 `format!` 交叉键；`fan` 不再整维克隆（改为按页查 core），每次重建少约 1000 次分配；
+  - 补 i18n 键（牌堆无障碍名、已选中、其余写法）、隐藏层不再带 tooltip、方向按钮与归并开关补无障碍名、范围切换（含日历/时钟盘）统一在 `set_range` 里复位页码与展开态。
+- **取舍**：卡片点击仍挂在 `Border` 上（本栈无 tab stop/键盘事件构建器，仓库其它页面同样只有指针交互）——键盘可达性作为已知限制记录，未为此改用 `Button`（会引入按钮 chrome 改变卡片观感）；牌堆点击恒为「选中 + 切换展开」，不再支持二次点击取消选中。
+- **实测验证**：`cargo fmt --all -- --check` 0 差异；`cargo clippy -p globaltokentracker-ui --all-targets --locked -- -D warnings` exit 0；`cargo test -p globaltokentracker-ui --locked` **43 passed**。隔离数据目录（`GTT_DATA_DIR` + `GTT_UI_TEST_INSTANCE`）实机验收：卡片网格/牌堆后牌/扇形面/两行控制条/分页均按预期渲染；把过渡临时拉到 2000ms 连拍三帧，确认**交叉淡入淡出真实发生**（中间帧可见牌堆面淡出、扇形面淡入），且单元尺寸恒定、邻卡零位移。
+- **边界**：未写入本机正式账本；`crates/ui/src/pages/history.rs` 的表格专用项（`HISTORY_PLANS`/`table_head`/`row_view`/`history_rows` 等）已随本次删除并确认全仓无引用。
+
+## S199 依赖升级至最新（windows 家族除外）（2026-12-26）
+
+- **动机**：用户要求把项目依赖升到最新，并与历史页改造一起推送。
+- **已升级**（crates.io max_stable）：`jiff 0.2.37 → 1.1.1`、`rusqlite 0.40.2 → 0.44.0`、`notify 8.2.0 → 9.0.1`、`tray-icon 0.25.1 → 0.29.0`、`mdns-sd 0.21.5 → 0.23.1`、`if-addrs 0.15.0 → 0.16.0`，加上此前完成的兼容升级（anyhow/flate2/rcgen/rustls/serde/serde_json/sha2/thiserror/tracing/ureq/zstd/clap/ctrlc/tracing-subscriber/crossbeam-channel/winresource）与 `cargo update` 的传递依赖；`rust-version` 1.90 → 1.95。
+- **适配**：`jiff 1.1` 把 `Zoned` 改名为 `ZonedDateTime`、`Timestamp::to_zoned` 改为 `to_zoned_datetime`（UI 侧 7 处）；`rustls 0.23.48+` 弃用 `ring::default_provider()` → 函数级 `#[allow(deprecated)]` + 写明取舍（换 aws-lc-rs 会给所有平台构建引入 C 工具链，而配对只是局域网自签证书）；UI 的 `windows-sys` 补显式 `Win32_Security` feature（`CreateFileW`/`CreateMutexW`/`RegCreateKeyExW` 的签名引用 `SECURITY_ATTRIBUTES`，此前靠依赖图顺带开启）。
+- **未升级（阻塞，有实证）**：windows 家族 `windows-reactor/windows-canvas/windows-composition 0.100 → 0.101`、`windows 0.62 → 0.101`、`windows-sys 0.60 → 0.101`。实测：上游 0.101 的 `windows-canvas` **移除了 `TextFormat`/`TextAlignment`/`ParagraphAlignment`/`WordWrapping`**（UI 侧 34 处调用），且重做 vendor 会**丢掉我们的两个补丁**（canvas 共享 GPU device、reactor 的 Border 滚轮事件与下拉菜单方向）以及两份 `PATCH.md`；滚轮补丁依赖手写的 vtable 槽位顺序，需针对 0.101 重新推导（带内存安全风险）。因此本次保持 0.100 并保留 vendored 补丁，另行立项。
+- **实测验证**：`cargo fmt --all -- --check` 0 差异；`cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0；`cargo test --workspace --locked --no-fail-fast`：ui `43 passed`、core `147 passed / 12 failed`（12 项 `peer::tests::*` 为本机 external interface 禁用的既存环境性失败，HEAD 干净 worktree 复跑一致）、cli `3+6`、ffi `1`、setup `5`。新依赖下隔离实例冒烟：历史页 KPI/控制条/卡片渲染正常。
+- **边界**：未触碰本机正式账本；未改 `vendor/`；windows 0.101 的迁移（canvas 文本 API + 补丁重放 + 全部画布视觉回归）留作后续任务。
