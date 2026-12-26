@@ -1724,7 +1724,7 @@ mod tests {
         assert!((365..=371).contains(&heat.len()), "{}", heat.len());
         let first: jiff::civil::Date = heat[0].date.parse().unwrap();
         assert_eq!(first.weekday(), jiff::civil::Weekday::Monday);
-        let today = jiff::Zoned::now().date();
+        let today = jiff::ZonedDateTime::now().date();
         assert_eq!(heat.last().unwrap().date, today.to_string());
         // Today's week column is the 53rd, with today at weekday-index row.
         let wd = i64::from(today.weekday().to_monday_zero_offset());

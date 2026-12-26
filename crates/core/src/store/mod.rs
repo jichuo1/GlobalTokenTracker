@@ -175,7 +175,7 @@ impl Store {
             .unwrap_or_else(|| std::path::PathBuf::from("backups"));
         let date_str = jiff::Timestamp::from_millisecond(cutoff_ms)
             .map(|ts| {
-                ts.to_zoned(jiff::tz::TimeZone::system())
+                ts.to_zoned_datetime(jiff::tz::TimeZone::system())
                     .strftime("%Y%m%d")
                     .to_string()
             })

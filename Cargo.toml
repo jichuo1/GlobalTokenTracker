@@ -17,7 +17,7 @@ windows-reactor = { path = "vendor/windows-reactor" }
 version = "1.0.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.90"
+rust-version = "1.95"
 
 [workspace.dependencies]
 globaltokentracker-core = { path = "crates/core" }

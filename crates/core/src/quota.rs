@@ -125,7 +125,7 @@ fn codex_stale(auth: &Value) -> bool {
     let stale = auth["last_refresh"].as_str().and_then(|s| {
         s.parse::<jiff::Timestamp>()
             .ok()
-            .map(|t| (jiff::Timestamp::now() - t).get_seconds() > REFRESH_STALE_SECS)
+            .map(|t| (jiff::Timestamp::now() - t).as_secs() > REFRESH_STALE_SECS)
     });
     stale.unwrap_or(true)
 }

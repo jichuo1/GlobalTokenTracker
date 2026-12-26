@@ -579,12 +579,11 @@ pub fn en(zh: &str) -> &str {
         "活跃天" => "Active days",
         "最后活跃日" => "Last active day",
         "名称" => "Name",
-        "按{}排序" => "Sort by {}",
         "{} · {} 事件" => "{} · {} events",
         "搜索模型或来源名" => "Search model or source names",
         "智能归并" => "Smart merge",
-        "把同一模型的不同渠道写法归并成一行，例如 4.1Flash 与 4.1flash。" => {
-            "Folds the different channel spellings of one model into a single row, e.g. 4.1Flash and 4.1flash."
+        "把同一模型的不同渠道写法归并成一张卡，例如 4.1Flash 与 4.1flash。" => {
+            "Folds the different channel spellings of one model into a single card, e.g. 4.1Flash and 4.1flash."
         }
         "把同一模型的不同渠道写法归并成一行（历史页）" => {
             "Fold the different channel spellings of one model into one row (History page)"
@@ -616,13 +615,10 @@ pub fn en(zh: &str) -> &str {
         "未计价事件" => "Unpriced events",
         "缺少可用价格" => "No usable price",
         "这段时间没有事件" => "No events in this window",
-        "没有匹配的行" => "No matching rows",
-        "仅显示前 {} 行，请用搜索缩小范围" => {
-            "Showing only the first {} rows — narrow the search to see the rest"
-        }
-        "选中行不在当前显示范围内" => "The selected row is not in the current view",
-        "点选一行查看写法变体、构成分布与每日趋势" => {
-            "Pick a row to see its spelling variants, breakdown and daily trend"
+        "没有匹配的卡片" => "No matching cards",
+        "选中行不在当前页" => "The selected card is not on this page",
+        "点选一张卡查看写法变体、构成分布与每日趋势" => {
+            "Pick a card to see its spelling variants, breakdown and daily trend"
         }
         "模型×来源 没有可展开的详情；切到「模型」或「来源」查看写法与趋势。" => {
             "Model × source has no detail to expand; switch to Model or Source for spellings and trends."
@@ -640,6 +636,15 @@ pub fn en(zh: &str) -> &str {
         "⚠ {} 条事件缺少可用价格，费用不含它们" => {
             "⚠ {} events have no usable price and are excluded from the cost"
         }
+        "其余 {} 种写法见详情卡" => "{} more spellings — see the detail card",
+        "{} · {} 事件 · {} 种写法" => "{} · {} events · {} spellings",
+        "（已选中）" => " (selected)",
+        "收起" => "Collapse",
+        "收起写法堆叠" => "Collapse the spelling stack",
+        "当前降序，点击改为升序" => "Descending — click for ascending",
+        "当前升序，点击改为降序" => "Ascending — click for descending",
+        "第 {} / {} 页 · 共 {} 张" => "Page {} / {} · {} cards",
+        "{} 事件" => "{} events",
         "含对端设备 {} 条" => "Includes {} rows from peer devices",
         "仅本机数据" => "This PC only",
         _ => zh,

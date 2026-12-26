@@ -1038,9 +1038,11 @@ impl super::Store {
         let dates: Vec<String> = days
             .iter()
             .filter_map(|&d| {
-                jiff::Timestamp::from_millisecond(d * DAY)
-                    .ok()
-                    .map(|t| t.to_zoned(jiff::tz::TimeZone::UTC).date().to_string())
+                jiff::Timestamp::from_millisecond(d * DAY).ok().map(|t| {
+                    t.to_zoned_datetime(jiff::tz::TimeZone::UTC)
+                        .date()
+                        .to_string()
+                })
             })
             .collect();
         let marks = vec!["?"; dates.len()].join(",");

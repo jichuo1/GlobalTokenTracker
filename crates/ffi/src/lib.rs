@@ -137,7 +137,7 @@ fn range_op(req: WindowOp) -> Result<Value, String> {
             Range::from_config(&range.key, range.start_ms, range.end_ms)
         }
     };
-    let now = jiff::Zoned::now();
+    let now = jiff::ZonedDateTime::now();
     let span = r.custom_day_span();
     Ok(json!({
         "range": r,

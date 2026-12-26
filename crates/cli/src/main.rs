@@ -244,7 +244,7 @@ fn main() -> Result<()> {
         Cmd::Prune { keep_days, vacuum } => {
             let n = engine.store.rebuild_rollups(&local_offset())?;
             println!("daily_rollups: {n} rows rebuilt before prune");
-            let cutoff = jiff::Zoned::now()
+            let cutoff = jiff::ZonedDateTime::now()
                 .checked_sub(jiff::SignedDuration::from_hours(keep_days * 24))
                 .unwrap()
                 .timestamp()
@@ -263,7 +263,7 @@ fn main() -> Result<()> {
         } => {
             let n = engine.store.rebuild_rollups(&local_offset())?;
             println!("daily_rollups: {n} rows verified/rebuilt before archive");
-            let cutoff = jiff::Zoned::now()
+            let cutoff = jiff::ZonedDateTime::now()
                 .checked_sub(jiff::SignedDuration::from_hours(keep_days * 24))
                 .unwrap()
                 .timestamp()
@@ -303,7 +303,7 @@ fn export(engine: &Engine, span: &str, out: Option<&std::path::Path>) -> Result<
     );
     for r in &rows {
         let ts = jiff::Timestamp::from_millisecond(r.ts_start.unwrap_or(0))?
-            .to_zoned(jiff::tz::TimeZone::system())
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
             .strftime("%Y-%m-%dT%H:%M:%S%:z")
             .to_string();
         buf.push_str(&ts);
@@ -355,7 +355,7 @@ fn export(engine: &Engine, span: &str, out: Option<&std::path::Path>) -> Result<
 
 fn span_ms(span: &str) -> (Option<i64>, Option<i64>) {
     // Local-midnight boundaries via jiff; today = [00:00 local, now].
-    let now = jiff::Zoned::now();
+    let now = jiff::ZonedDateTime::now();
     let start_of_today = now.start_of_day().unwrap().timestamp().as_millisecond();
     match span {
         "today" => (Some(start_of_today), None),

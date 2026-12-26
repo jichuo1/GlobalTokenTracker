@@ -82,6 +82,11 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+// rustls 0.23.48+ deprecates the *ring* provider only because ring has no
+// post-quantum algorithms. Pairing is LAN-only with self-signed certs, and the
+// alternative (aws-lc-rs) would put a C toolchain into every platform build —
+// so ring stays until that trade-off changes.
+#[allow(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

@@ -8,12 +8,12 @@ workspace = true
 
 [dependencies]
 globaltokentracker-core = { workspace = true }
-crossbeam-channel = "0.5.15"
-jiff = "0.2.37"
-notify = "8.2.0"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
-tray-icon = "0.25.1"
+crossbeam-channel = "0.5.17"
+jiff = "1.1.1"
+notify = "9.0.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tray-icon = "0.29.0"
 windows = { version = "0.62.2", features = [
     "Win32_Globalization",
     "Win32_Graphics_DirectWrite",
@@ -27,10 +27,15 @@ windows-sys = { version = "0.60.2", features = [
     "Win32_System_Console",
     "Win32_System_Threading",
     "Win32_System_Registry",
+    # CreateFileW / CreateMutexW / RegCreateKeyExW are gated on this one
+    # (their signatures take SECURITY_ATTRIBUTES). It used to arrive by
+    # feature unification from another crate in the graph; declare it here so
+    # a dependency bump can't silently drop it.
+    "Win32_Security",
     "Win32_Storage_FileSystem",
 ] }
 windows-reactor = "=0.100.0"
 windows-composition = { version = "0.100.0", default-features = false, features = ["reactor"] }
 
 [build-dependencies]
-winresource = "0.1"
+winresource = "0.1.34"

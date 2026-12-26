@@ -71,7 +71,7 @@ impl Range {
         let (a, b) = (h1.min(h2).clamp(0, 23), h1.max(h2).clamp(0, 23));
         let at = |h: i8| {
             day.at(h, 0, 0, 0)
-                .to_zoned(tz.clone())
+                .to_zoned_datetime(tz.clone())
                 .map(|z| z.timestamp().as_millisecond())
                 .unwrap_or_default()
         };
@@ -216,7 +216,7 @@ impl Range {
         }
         let hour = |ms: i64| {
             jiff::Timestamp::from_millisecond(ms)
-                .map(|t| t.to_zoned(tz.clone()).hour())
+                .map(|t| t.to_zoned_datetime(tz.clone()).hour())
                 .unwrap_or(0)
         };
         let midnight = first
@@ -288,14 +288,14 @@ impl QuickRange {
 
     /// The window for the current local day.
     pub fn range(self) -> Range {
-        let (first, last) = self.days_on(jiff::Zoned::now().date());
+        let (first, last) = self.days_on(jiff::ZonedDateTime::now().date());
         Range::custom_days(first, last)
     }
 }
 
 /// Local start-of-day `days_ago` days back, epoch ms (0 = today).
 pub fn day_start_ms(days_ago: i64) -> i64 {
-    let now = jiff::Zoned::now();
+    let now = jiff::ZonedDateTime::now();
     now.start_of_day()
         .and_then(|d| d.checked_sub(jiff::SignedDuration::from_hours(days_ago * 24)))
         .map(|d| d.timestamp().as_millisecond())
@@ -313,14 +313,14 @@ pub fn local_date(ms: i64) -> jiff::civil::Date {
 }
 
 fn local_day_start_in(tz: &jiff::tz::TimeZone, d: jiff::civil::Date) -> i64 {
-    d.to_zoned(tz.clone())
+    d.to_zoned_datetime(tz.clone())
         .map(|z| z.timestamp().as_millisecond())
         .unwrap_or_default()
 }
 
 fn local_date_in(tz: &jiff::tz::TimeZone, ms: i64) -> jiff::civil::Date {
     jiff::Timestamp::from_millisecond(ms)
-        .map(|t| t.to_zoned(tz.clone()).date())
+        .map(|t| t.to_zoned_datetime(tz.clone()).date())
         .unwrap_or(jiff::civil::Date::constant(1970, 1, 1))
 }
 
@@ -329,7 +329,7 @@ pub fn start_of_local_day(ms: i64) -> i64 {
     jiff::Timestamp::from_millisecond(ms)
         .ok()
         .and_then(|t| {
-            t.to_zoned(jiff::tz::TimeZone::system())
+            t.to_zoned_datetime(jiff::tz::TimeZone::system())
                 .start_of_day()
                 .ok()
                 .map(|d| d.timestamp().as_millisecond())
@@ -521,7 +521,7 @@ pub struct DetailVm {
 }
 
 pub fn local_utc_offset() -> String {
-    let secs = jiff::Zoned::now().offset().seconds();
+    let secs = jiff::ZonedDateTime::now().offset().seconds();
     let sign = if secs < 0 { '-' } else { '+' };
     let a = secs.unsigned_abs();
     format!("{sign}{:02}:{:02}", a / 3600, (a % 3600) / 60)
@@ -1044,7 +1044,7 @@ pub mod fmt {
         let Ok(t) = jiff::Timestamp::from_millisecond(ms) else {
             return "—".into();
         };
-        t.to_zoned(jiff::tz::TimeZone::system())
+        t.to_zoned_datetime(jiff::tz::TimeZone::system())
             .strftime("%m-%d %H:%M")
             .to_string()
     }
@@ -1055,7 +1055,7 @@ pub mod fmt {
         let Ok(t) = jiff::Timestamp::from_millisecond(ms) else {
             return "—".into();
         };
-        t.to_zoned(jiff::tz::TimeZone::system())
+        t.to_zoned_datetime(jiff::tz::TimeZone::system())
             .strftime("%Y-%m-%d")
             .to_string()
     }
@@ -1066,7 +1066,7 @@ pub mod fmt {
         let Ok(t) = jiff::Timestamp::from_millisecond(ms) else {
             return "—".into();
         };
-        t.to_zoned(jiff::tz::TimeZone::system())
+        t.to_zoned_datetime(jiff::tz::TimeZone::system())
             .strftime("%Y-%m-%d %H:%M:%S")
             .to_string()
     }

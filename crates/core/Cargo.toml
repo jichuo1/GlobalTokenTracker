@@ -7,26 +7,26 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
-flate2 = "1.1.10"
-jiff = "0.2.37"
-if-addrs = "0.15.0"
-mdns-sd = { version = "0.21.5", default-features = false }
-notify = "8.2.0"
+flate2 = "1.1.11"
+jiff = "1.1.1"
+if-addrs = "0.16.0"
+mdns-sd = { version = "0.23.1", default-features = false }
+notify = "9.0.1"
 rayon = "1.12.0"
-rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
 ring = "0.17.14"
-rusqlite = { version = "0.40.2", features = ["bundled"] }
-rustls = { version = "0.23.45", default-features = false, features = ["ring", "std"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.151", features = ["preserve_order"] }
-sha2 = "0.11.0"
-thiserror = "2.0.21"
-tracing = "0.1.44"
-ureq = { version = "3.4.2", features = ["json"] }
-zstd = "0.14.0"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+sha2 = "0.11.3"
+thiserror = "2.0.24"
+tracing = "0.1.45"
+ureq = { version = "3.6.0", features = ["json"] }
+zstd = "0.14.6"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60.2", features = [

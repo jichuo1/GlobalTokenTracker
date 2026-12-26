@@ -909,7 +909,10 @@ fn valid_date(day: &str) -> bool {
 /// Epoch ms of UTC midnight opening `YYYY-MM-DD`.
 pub(crate) fn date_start_ms(day: &str) -> Option<i64> {
     let date: jiff::civil::Date = day.parse().ok()?;
-    let ts = date.to_zoned(jiff::tz::TimeZone::UTC).ok()?.timestamp();
+    let ts = date
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .ok()?
+        .timestamp();
     (civil_date(ts.as_millisecond().div_euclid(DAY_MS)) == day).then(|| ts.as_millisecond())
 }
 

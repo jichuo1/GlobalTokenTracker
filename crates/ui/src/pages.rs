@@ -435,7 +435,7 @@ fn cal_month(
 /// Local wall-clock hour of an epoch-ms instant (system zone).
 fn local_hour(ms: i64) -> i8 {
     jiff::Timestamp::from_millisecond(ms)
-        .map(|t| t.to_zoned(jiff::tz::TimeZone::system()).hour())
+        .map(|t| t.to_zoned_datetime(jiff::tz::TimeZone::system()).hour())
         .unwrap_or(0)
 }
 
@@ -503,7 +503,7 @@ fn custom_range_row(
     clock_dial: &w::ClockDialHandle,
 ) -> View {
     use globaltokentracker_core::viewmodel::local_date;
-    let now = jiff::Zoned::now();
+    let now = jiff::ZonedDateTime::now();
     let today = now.date();
     // end_ms is exclusive — the last INCLUDED day is the one before it.
     let (first, last) = (local_date(start_ms), local_date(end_ms - 1));
@@ -4415,7 +4415,7 @@ pub fn settings_page(
         .map(|t| {
             tf!(
                 "同步于 {}",
-                t.to_zoned(jiff::tz::TimeZone::system())
+                t.to_zoned_datetime(jiff::tz::TimeZone::system())
                     .strftime("%Y-%m-%d %H:%M")
             )
         })

@@ -182,6 +182,10 @@ pub struct Shell {
     history_ruler: ElementRef<SwapChainPanel>,
     /// History detail card: daily-trend hover state + repaint handle.
     history_trend: widgets::TrendHandle,
+    /// History card deck: current page (0-based) and the row whose spelling
+    /// stack is fanned open.
+    history_page: usize,
+    history_expanded: Option<String>,
     page: Page,
     scanning: bool,
     /// A filesystem event arrived while a scan was running — rescan when it ends.
@@ -416,6 +420,11 @@ pub enum Msg {
     /// History page: a row was clicked (its key), or the selected row again
     /// (`None` folds the detail card away).
     HistorySelect(Option<String>),
+    /// History page: a merged card was clicked — select it and toggle its
+    /// spelling stack open.
+    HistoryDeck(String),
+    /// History page: the card pager moved.
+    HistoryPage(usize),
     /// Prices page: the search box text changed.
     PriceQuery(String),
     /// Prices page: "only models the sources disagree on" toggled.
@@ -547,7 +556,7 @@ const BLOCK_HOST_KEYS: [[&str; MAX_SLIDE]; 2] = [
 fn cal_month_of(r: Range) -> (i16, i8) {
     let d = match r {
         Range::Custom { end_ms, .. } => globaltokentracker_core::viewmodel::local_date(end_ms - 1),
-        _ => jiff::Zoned::now().date(),
+        _ => jiff::ZonedDateTime::now().date(),
     };
     (d.year(), d.month())
 }
@@ -1126,6 +1135,8 @@ impl Component for Shell {
             history_w: 1180.0 - 48.0 - 2.0 * theme.pad - 2.0,
             history_ruler: ElementRef::new(),
             history_trend: widgets::TrendHandle::default(),
+            history_page: 0,
+            history_expanded: None,
             canvas_ready: usize::MAX,
             page,
             scanning: true,
@@ -1462,7 +1473,7 @@ impl Component for Shell {
                 let Ok(day) = jiff::civil::Date::new(y, m, d) else {
                     return;
                 };
-                if day > jiff::Zoned::now().date() {
+                if day > jiff::ZonedDateTime::now().date() {
                     return;
                 }
                 self.clock_anchor = None;
@@ -1498,7 +1509,7 @@ impl Component for Shell {
             }
             Msg::CalMonth(delta) => {
                 let (y, m) = self.cal_month;
-                let now = jiff::Zoned::now().date();
+                let now = jiff::ZonedDateTime::now().date();
                 if let Ok(first) = jiff::civil::Date::new(y, m, 1)
                     && let Ok(next) = first.checked_add(jiff::Span::new().months(i32::from(delta)))
                     && (next.year(), next.month()) <= (now.year(), now.month())
@@ -1507,7 +1518,7 @@ impl Component for Shell {
                 }
             }
             Msg::CalQuick(key) => {
-                let today = jiff::Zoned::now().date();
+                let today = jiff::ZonedDateTime::now().date();
                 let days = |n: i64| today.saturating_sub(jiff::Span::new().days(n));
                 let (first, last) = match key {
                     "昨天" => (days(1), days(1)),
@@ -2150,6 +2161,8 @@ impl Component for Shell {
                 // Row keys change with the merge flag — the old selection no
                 // longer names anything.
                 self.history_sel = None;
+                self.history_page = 0;
+                self.history_expanded = None;
                 self.history_trend.inv.invalidate();
                 // Nothing landed yet: the startup load is still in flight and
                 // `Msg::Loaded` re-aims at the flag this write saved, so a
@@ -2186,15 +2199,34 @@ impl Component for Shell {
                 // Keys are per-dimension — a selection made in one names
                 // nothing in another.
                 self.history_sel = None;
+                self.history_page = 0;
+                self.history_expanded = None;
                 self.history_trend.inv.invalidate();
             }
-            Msg::HistorySort(key) => self.history_sort = self.history_sort.toggle(key),
-            Msg::HistoryQuery(q) => self.history_query = q,
+            Msg::HistorySort(key) => {
+                self.history_sort = self.history_sort.toggle(key);
+                // A new order starts at the top of the deck.
+                self.history_page = 0;
+            }
+            Msg::HistoryQuery(q) => {
+                self.history_query = q;
+                self.history_page = 0;
+            }
             Msg::HistorySelect(key) => {
                 self.history_sel = key;
                 // The detail card's daily trend now belongs to another row.
                 self.history_trend.inv.invalidate();
             }
+            Msg::HistoryDeck(key) => {
+                self.history_sel = Some(key.clone());
+                self.history_expanded = if self.history_expanded.as_deref() == Some(key.as_str()) {
+                    None
+                } else {
+                    Some(key)
+                };
+                self.history_trend.inv.invalidate();
+            }
+            Msg::HistoryPage(p) => self.history_page = p,
             Msg::PriceQuery(q) => {
                 self.price_query = q;
                 self.refresh_price_view();
@@ -3066,6 +3098,8 @@ impl Shell {
                     ruler: &self.history_ruler,
                     trend: &self.history_trend,
                     trend_avg: self.config.trend_line,
+                    page: self.history_page,
+                    expanded: self.history_expanded.as_deref(),
                 },
             ),
             Page::Quota => quota_page(snap, theme, &self.quota_collapsed, context),
@@ -3380,6 +3414,11 @@ impl Shell {
             return;
         }
         self.range = r;
+        // A new window re-derives every history row: page and open stack go
+        // back to the start (the early return above keeps a re-picked range
+        // where the user left it).
+        self.history_page = 0;
+        self.history_expanded = None;
         self.config.range = r.key().to_string();
         if let Range::Custom { start_ms, end_ms } = r {
             self.config.range_start_ms = Some(start_ms);

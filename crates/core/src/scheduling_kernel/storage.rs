@@ -158,10 +158,10 @@ impl State {
         let (columns, rows, readonly) = {
             let mut statement = self.conn.prepare(sql).map_err(db_error)?;
             let readonly = statement.readonly();
+            // rusqlite 0.44 returns an iterator here instead of a slice.
             let columns = statement
                 .column_names()
-                .iter()
-                .map(|s| (*s).to_owned())
+                .map(str::to_owned)
                 .collect::<Vec<_>>();
             let count = columns.len();
             let mut rows = Vec::new();
