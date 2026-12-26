@@ -2436,3 +2436,14 @@
   - **委员会审查**：3 个独立审查代理（core 正确性与性能 / UI 视觉与交互 / 集成与回归安全）提出 3 条阻断 + 12 条重要 + 11 条建议；阻断与重要项全部修复（含 `Msg::Loaded` 未比 `smart_merge` 的状态不一致、趋势句柄跨页残留、i18n 键带前导 ` · ` 致英文回落、表格卡无高度上限、KPI 半空行、`last_ms` 渲染成 `00:00`、`model_identities` 每次全扫、SQL 回落用过期时区帧、显示名/归并原因两套实现），随后 2 个复核代理复核修复本身。
 - **本机视觉验收**：以 `GTT_DATA_DIR` 隔离副本 + `GTT_UI_TEST_INSTANCE` 并行实例启动（不触碰真实账本与用户正在运行的实例），在设计尺寸下逐项验证导航 10 项、KPI 3+3、控制条（维度/搜索/归并开关/提示）、表格全列与徽标、选中行与详情卡（写法变体表、构成分布、每日趋势画布 tooltip、对端提示）、搜索过滤、归并开/关切换与关闭态提示；验收中发现并修复「关闭态提示恒为没有可归并的写法」这一缺陷。
 - **边界**：GUI 验收跑在隔离副本上，未写入本机正式账本；未改动 schema/迁移/总览页；`blocked` 口径为「全库判定 ∩ 当前范围触及的桶」，UI 文案已按此措辞；未提交 git。
+
+## S197 适配 clippy 1.101 门禁（2026-12-26）
+
+- **动机**：S196 推送后 Alpha 工作流失败。回执显示 CI 用 `dtolnay/rust-toolchain@stable`（**clippy 1.101.0**），本机为 1.100.1；1.101 把 `unnecessary_lazy_evaluations` 扩展到 `bool::then(|| <廉价算术>)`，并对 `if c { … } else { false }` 新增 `ifs_as_logical_ops` 告警。
+- **归因（实证）**：在 HEAD 基线 `78f229c` 的干净 worktree 上用同一 1.101 复跑，报出**完全相同的 6 处**（`store/query.rs:72/77/89/94`、`pricing/mod.rs:744`、`peer/pairing.rs:471`）——即 main 在该工具链下本就红；S196 仅额外带入 `history.rs` 的 4 处（当时照 `ShareRow` 既有写法写的）。
+- **修复**：
+  1. `crates/core/src/history.rs`（S196 新增）：5 处 `then(|| …)` → `then_some(…)`；被丢弃分支里的 f64 除零只产生 `inf`，不 panic。
+  2. 既有代码同类告警 8 处：`store/query.rs` 5 处 `then_some`；`pricing/mod.rs:744` 的 `unwrap_or_else(|| {纯表达式})` → `unwrap_or(纯表达式)`；`peer/pairing.rs:471` 的 `if c { match … } else { false }` → `c && match …`（`&&` 短路与原 `if` 等价，副作用时机不变）；`ui/src/pages/speed.rs:158` 1 处 `then_some`。
+- **取舍**：全部按 clippy 建议做等价改写，不加 `#[allow]`；`peer/pairing.rs` 属安全敏感路径，改写只把 `if/else false` 换成短路 `&&`，控制流与副作用时机不变。另一可选方案是在工作流或 `rust-toolchain.toml` 钉住 1.100.x，本次未采用（避免掩盖新 lint）。
+- **实测对比与全量验证**：`cargo +1.101.0 fmt --all -- --check` exit 0；`cargo +1.101.0 clippy --workspace --all-targets --locked -- -D warnings` **exit 0**（仅 2 条既存 manifest 告警）；`cargo +1.101.0 test --workspace --locked --no-fail-fast` 与默认 1.100.1 结果一致（ui `42 passed`、core `147 passed / 12 failed`、cli `3+6`、ffi `1`、setup `5`；12 项 `peer::tests::*` 仍为本机 external interface 禁用导致的既存环境性失败）。
+- **边界**：本机无法运行 `peer::tests`（外部接口禁用），`pairing.rs` 的改写由远端 macOS/Windows 单测门禁验证；改写只涉及 `Option` 构造与短路布尔，不触碰任何聚合数值。
