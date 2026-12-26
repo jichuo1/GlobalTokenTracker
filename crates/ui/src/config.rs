@@ -71,6 +71,10 @@ pub struct UiConfig {
     pub heat_metric: String,
     /// Trend card: overlay the trailing 7-bucket moving average line.
     pub trend_line: bool,
+    /// History page: fold the different channel spellings of one model into a
+    /// single row (`4.1Flash` / `4.1flash`). Off by default — the raw
+    /// per-spelling rows stay one click away.
+    pub smart_merge: bool,
     /// page name → layout
     pub pages: BTreeMap<String, PageLayout>,
     /// LAN devices included in the statistics (device ids); `None` = all
@@ -107,6 +111,7 @@ impl Default for UiConfig {
             update_auto: true,
             heat_metric: "tokens".into(),
             trend_line: false,
+            smart_merge: false,
             pages: BTreeMap::new(),
             devices: None,
             share_lan: false,
@@ -243,5 +248,21 @@ mod tests {
         let back: UiConfig = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert!(back.share_lan);
         assert_eq!(back.devices, Some(vec!["abc".to_string()]));
+    }
+
+    #[test]
+    fn smart_merge_defaults_off_and_survives_an_old_ui_json() {
+        // A ui.json written before the History page has no key at all.
+        assert!(!UiConfig::default().smart_merge);
+        let old: UiConfig = serde_json::from_str("{\"range\":\"week\"}").unwrap();
+        assert!(!old.smart_merge);
+        let c = UiConfig {
+            smart_merge: true,
+            ..Default::default()
+        };
+        let back: UiConfig = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(back.smart_merge);
+        let on: UiConfig = serde_json::from_str("{\"smart_merge\":true}").unwrap();
+        assert!(on.smart_merge);
     }
 }

@@ -18,7 +18,9 @@ use globaltokentracker_core::viewmodel::Range;
 use globaltokentracker_core::viewmodel::{app_display, fmt};
 use windows_reactor::*;
 
+mod history;
 mod speed;
+pub use history::{HistoryArgs, HistoryDim, HistorySort, HistorySortKey, history_page};
 pub use speed::{SpeedArgs, SpeedMetric, speed_page};
 
 pub fn keyed(views: Vec<View>) -> impl Iterator<Item = KeyedView> {
@@ -4466,6 +4468,14 @@ pub fn settings_page(
             Msg::SetCloseAction,
         ),
     );
+    // History page: fold the different channel spellings of one model into a
+    // single row (the per-spelling detail stays in the row's detail card).
+    let merge_row = setting_row(
+        theme,
+        "智能归并",
+        Some("把同一模型的不同渠道写法归并成一行（历史页）"),
+        switch(theme, config.smart_merge, ctx.callback(Msg::SetSmartMerge)),
+    );
 
     let interface_row = setting_row(
         theme,
@@ -4511,7 +4521,14 @@ pub fn settings_page(
                 theme,
                 vstack(
                     theme.gap,
-                    vec![lang_row, currency_row, fx_row, autostart_row, close_row],
+                    vec![
+                        lang_row,
+                        currency_row,
+                        fx_row,
+                        autostart_row,
+                        close_row,
+                        merge_row,
+                    ],
                 ),
             )],
         ),

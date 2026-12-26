@@ -104,6 +104,7 @@ pub fn en(zh: &str) -> &str {
         // ---- nav & page titles
         "总览" => "Overview",
         "明细" => "Details",
+        "历史" => "History",
         "配额" => "Quota",
         "数据源" => "Sources",
         "调度" => "Scheduling",
@@ -569,6 +570,78 @@ pub fn en(zh: &str) -> &str {
             "The device's ledger is busy. Try again shortly."
         }
         "该设备运行的版本不兼容。" => "That device runs an incompatible version.",
+        // ---- history page
+        "模型×来源" => "Model × source",
+        "token" => "Tokens",
+        "事件" => "Events",
+        "推理" => "Reasoning",
+        "占比" => "Share",
+        "活跃天" => "Active days",
+        "最后活跃日" => "Last active day",
+        "名称" => "Name",
+        "按{}排序" => "Sort by {}",
+        "{} · {} 事件" => "{} · {} events",
+        "搜索模型或来源名" => "Search model or source names",
+        "智能归并" => "Smart merge",
+        "把同一模型的不同渠道写法归并成一行，例如 4.1Flash 与 4.1flash。" => {
+            "Folds the different channel spellings of one model into a single row, e.g. 4.1Flash and 4.1flash."
+        }
+        "把同一模型的不同渠道写法归并成一行（历史页）" => {
+            "Fold the different channel spellings of one model into one row (History page)"
+        }
+        "匹配 {} / {}" => "{} of {} match",
+        "已归并 {} 组 · 原始 {} → 归并 {}" => {
+            "Merged {} groups · {} spellings → {} rows"
+        }
+        "可归并 {} 组写法" => "{} groups of spellings can be merged",
+        "没有可归并的写法" => "No spellings to merge",
+        "当前范围有 {} 组写法因计价键冲突保持独立" => {
+            "{} groups of spellings in this range stay separate: pricing keys conflict"
+        }
+        "归并 {} 种写法" => "{} spellings merged",
+        "未计价 {}" => "{} unpriced",
+        "计价键一致" => "Same pricing key",
+        "写法差异" => "Spelling differs",
+        "事件数" => "Events",
+        "总 token" => "Total tokens",
+        "输入 {} · 输出 {}" => "Input {} · output {}",
+        "估算费用" => "Estimated cost",
+        "{} 条未计价" => "{} unpriced",
+        "全部已计价" => "Fully priced",
+        "模型数" => "Models",
+        "原始 {} 种写法" => "{} raw spellings",
+        "原始写法，未归并" => "Raw spellings, not merged",
+        "来源数" => "Sources",
+        "{} 组模型×来源" => "{} model × source pairs",
+        "未计价事件" => "Unpriced events",
+        "缺少可用价格" => "No usable price",
+        "这段时间没有事件" => "No events in this window",
+        "没有匹配的行" => "No matching rows",
+        "仅显示前 {} 行，请用搜索缩小范围" => {
+            "Showing only the first {} rows — narrow the search to see the rest"
+        }
+        "选中行不在当前显示范围内" => "The selected row is not in the current view",
+        "点选一行查看写法变体、构成分布与每日趋势" => {
+            "Pick a row to see its spelling variants, breakdown and daily trend"
+        }
+        "模型×来源 没有可展开的详情；切到「模型」或「来源」查看写法与趋势。" => {
+            "Model × source has no detail to expand; switch to Model or Source for spellings and trends."
+        }
+        "写法变体" => "Spelling variants",
+        "写法" => "Spelling",
+        "未计价" => "Unpriced",
+        "计价键" => "Pricing key",
+        "按来源" => "By source",
+        "其余 {} 项 · {} 事件" => "{} more · {} events",
+        "每日趋势" => "Daily trend",
+        "首次 {} · 最后活跃日 {} · 活跃 {} 天" => {
+            "First {} · last active day {} · {} active days"
+        }
+        "⚠ {} 条事件缺少可用价格，费用不含它们" => {
+            "⚠ {} events have no usable price and are excluded from the cost"
+        }
+        "含对端设备 {} 条" => "Includes {} rows from peer devices",
+        "仅本机数据" => "This PC only",
         _ => zh,
     }
 }

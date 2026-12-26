@@ -70,6 +70,12 @@ pub enum LoadOutcome {
 /// (`PageData`), so a scan never gates them and they never gate a scan.
 pub struct Snapshot {
     pub vm: OverviewVm,
+    /// History page: the full per-model / per-source / model×source rows for
+    /// the selected range, folded under `config.smart_merge`.
+    pub history: globaltokentracker_core::history::HistoryVm,
+    /// Every raw model spelling in the ledger with its pricing key — the
+    /// identity table `history` merges against (shared, never copied).
+    pub identities: Arc<Vec<globaltokentracker_core::history::ModelIdentity>>,
     /// In-memory aggregates behind `vm` — range / tool / model changes are
     /// re-folded from it (microseconds) instead of re-querying the ledger.
     /// Shared: a refresh clones the `Arc`, never the groups.
@@ -127,6 +133,7 @@ pub enum Page {
     Overview,
     Speed,
     Detail,
+    History,
     Quota,
     Devices,
     Sources,
@@ -162,6 +169,19 @@ pub struct Shell {
     table_w: f64,
     /// Width rulers for the detail / prices table cards.
     table_rulers: [ElementRef<SwapChainPanel>; 2],
+    /// History page: which dimension the table lists, how it is sorted, what
+    /// was typed into the search box (fed back on every render, or the
+    /// framework clears it), and the selected row's key (may go stale).
+    history_dim: HistoryDim,
+    history_sort: HistorySort,
+    history_query: String,
+    history_sel: Option<String>,
+    /// Measured row width of the history table (DIPs) — see `HistoryArgs`.
+    history_w: f64,
+    /// Width ruler of the history table card.
+    history_ruler: ElementRef<SwapChainPanel>,
+    /// History detail card: daily-trend hover state + repaint handle.
+    history_trend: widgets::TrendHandle,
     page: Page,
     scanning: bool,
     /// A filesystem event arrived while a scan was running — rescan when it ends.
@@ -383,6 +403,19 @@ pub enum Msg {
     SetOverviewCols(usize),
     /// Table-card ruler: virtualized rows must span this many DIPs.
     SetTableWidth(f64),
+    /// History page: its own table-card ruler (one page, one width).
+    SetHistoryWidth(f64),
+    /// History page: the 智能归并 switch moved — persist it and re-fold.
+    SetSmartMerge(bool),
+    /// History page: dimension switched (模型 / 来源 / 模型×来源).
+    HistoryDim(HistoryDim),
+    /// History page: a sortable header cell was clicked.
+    HistorySort(HistorySortKey),
+    /// History page: the search box text changed.
+    HistoryQuery(String),
+    /// History page: a row was clicked (its key), or the selected row again
+    /// (`None` folds the detail card away).
+    HistorySelect(Option<String>),
     /// Prices page: the search box text changed.
     PriceQuery(String),
     /// Prices page: "only models the sources disagree on" toggled.
@@ -607,6 +640,8 @@ struct LoadReq {
     models: Option<Vec<String>>,
     /// LAN device scope (`None` = all devices).
     devices: Option<Vec<String>>,
+    /// History page: fold the different spellings of one model into one row.
+    smart_merge: bool,
     force_prices: bool,
     /// True when the caller knows visible data must be rebuilt even if the
     /// scan lands nothing (filter/range/page change, reprice, quota poll).
@@ -614,6 +649,10 @@ struct LoadReq {
     /// Aggregates from the previous load (`None` → build from scratch: first
     /// load, manual refresh, repricing).
     prev_cube: Option<Arc<Cube>>,
+    /// Model identity table from the previous load. Range-independent, so a
+    /// pure view reload (no disk scan) reuses it instead of re-reading half a
+    /// million ledger rows.
+    prev_identities: Option<Arc<Vec<globaltokentracker_core::history::ModelIdentity>>>,
     filter_gen: u64,
     /// Run the file scan first. Off for the startup load: the ledger already
     /// holds everything from the last session, so show it now and scan after.
@@ -633,15 +672,23 @@ fn load_all(req: LoadReq) -> Result<LoadOutcome, String> {
         apps,
         models,
         devices,
+        smart_merge,
         force_prices,
         force_views,
         prev_cube,
+        prev_identities,
         filter_gen,
         scan,
         sources,
         tray_only,
         extra_days,
     } = req;
+    // The identity table may only be reused while nothing could have entered
+    // the ledger behind this pass: no scan, the cube carried over, and no
+    // extra dirty days from writers this process never heard about (a new
+    // spelling in the cube but missing from the table would silently stay
+    // unmerged).
+    let identities_reusable = !scan && prev_cube.is_some() && extra_days.is_empty();
     let store = Store::open(&db_path()).map_err(|e| e.to_string())?;
     let (store, report, scan_ms) = if scan {
         let engine = Engine::new(store).map_err(|e| e.to_string())?;
@@ -736,10 +783,50 @@ fn load_all(req: LoadReq) -> Result<LoadOutcome, String> {
         .events_page(DETAIL_PAGE_SIZE, 0, apps.as_deref(), models.as_deref())
         .map_err(|e| e.to_string())?;
     let total = cube.event_count(apps.as_deref(), models.as_deref());
+    // History: the identity table (every raw spelling + its pricing key) is
+    // range-independent, so it is read once per load and shared; the rows
+    // themselves fold out of the cube like `vm`. A pure view reload (no disk
+    // scan, cube carried over, no hidden-window dirty days) reuses the
+    // previous table outright — see `identities_reusable`.
+    let identities = match prev_identities {
+        Some(prev) if identities_reusable => {
+            // A refreshed cube re-reads today / yesterday even without a scan,
+            // so a spelling this process never scanned can already be in the
+            // cube while the table still describes the previous one — those
+            // rows would fall back to "unmerged, no pricing key" until the
+            // next scan. Peer-only spellings are meant to miss the table, so
+            // coverage is checked against this device's models alone.
+            let known: std::collections::HashSet<&str> =
+                prev.iter().map(|i| i.name.as_str()).collect();
+            if cube
+                .local_model_names()
+                .iter()
+                .all(|m| known.contains(m.as_str()))
+            {
+                prev
+            } else {
+                Arc::new(store.model_identities().map_err(|e| e.to_string())?)
+            }
+        }
+        _ => Arc::new(store.model_identities().map_err(|e| e.to_string())?),
+    };
+    let history = store
+        .history_from_cube_for(
+            &cube,
+            identities.as_slice(),
+            range,
+            apps.as_deref(),
+            models.as_deref(),
+            devices.as_deref(),
+            smart_merge,
+        )
+        .map_err(|e| e.to_string())?;
     let fx = globaltokentracker_core::fx::status(&store);
     store.shrink_memory();
     Ok(LoadOutcome::Fresh(Box::new(Snapshot {
         vm,
+        history,
+        identities,
         cube,
         filter_gen,
         detail: DetailBundle {
@@ -904,9 +991,11 @@ impl Component for Shell {
         let app_filter = config.apps.clone();
         let model_filter = config.models.clone();
         let device_filter = config.devices.clone();
+        let smart_merge = config.smart_merge;
         let page = match std::env::var("GTT_PAGE").as_deref() {
             Ok("speed") => Page::Speed,
             Ok("detail") => Page::Detail,
+            Ok("history") => Page::History,
             Ok("quota") => Page::Quota,
             Ok("devices") => Page::Devices,
             Ok("sources") => Page::Sources,
@@ -939,9 +1028,11 @@ impl Component for Shell {
                 apps: app_filter,
                 models: model_filter,
                 devices: device_filter,
+                smart_merge,
                 force_prices: true,
                 force_views: true,
                 prev_cube: None,
+                prev_identities: None,
                 filter_gen: 0,
                 scan: false,
                 sources: None,
@@ -1027,6 +1118,14 @@ impl Component for Shell {
             // 1180 client - 2x24 page padding - card padding/border.
             table_w: 1180.0 - 48.0 - 2.0 * theme.pad - 2.0,
             table_rulers: [ElementRef::new(), ElementRef::new()],
+            history_dim: HistoryDim::Models,
+            history_sort: HistorySort::default(),
+            history_query: String::new(),
+            history_sel: None,
+            // 1180 client - 2x24 page padding - card padding/border.
+            history_w: 1180.0 - 48.0 - 2.0 * theme.pad - 2.0,
+            history_ruler: ElementRef::new(),
+            history_trend: widgets::TrendHandle::default(),
             canvas_ready: usize::MAX,
             page,
             scanning: true,
@@ -1109,6 +1208,9 @@ impl Component for Shell {
                 };
                 let mut fresh = false;
                 let mut startup_snapshot = false;
+                // A re-aim the cube cannot answer exactly leaves the views
+                // folded on a window / merge flag the user has moved away from.
+                let mut cube_refused = false;
                 let price_due = match outcome {
                     LoadOutcome::Fresh(s) => {
                         diag!("[scan] loaded, pending_rescan={}", self.pending_rescan);
@@ -1132,22 +1234,37 @@ impl Component for Shell {
                         let (apps, models) = (self.app_filter.clone(), self.model_filter.clone());
                         let devices = self.device_filter.clone();
                         let range = self.range;
+                        let smart_merge = self.config.smart_merge;
                         let gen_now = self.filter_gen;
                         let mut detail_stale = false;
                         if let Some(sn) = self.snap.as_mut()
-                            && (sn.vm.range != range || sn.filter_gen != gen_now)
+                            && (sn.vm.range != range
+                                || sn.filter_gen != gen_now
+                                || sn.history.merge_on != smart_merge)
                         {
-                            sn.vm.apply_cube_for(
+                            let vm_applied = sn.vm.apply_cube_for(
                                 &sn.cube,
                                 range,
                                 apps.as_deref(),
                                 models.as_deref(),
                                 devices.as_deref(),
                             );
+                            // Same re-aim for the history rows (their range /
+                            // merge flag may also have moved on since).
+                            let history_applied = sn.history.apply_cube_for(
+                                &sn.cube,
+                                sn.identities.as_slice(),
+                                range,
+                                apps.as_deref(),
+                                models.as_deref(),
+                                devices.as_deref(),
+                                smart_merge,
+                            );
                             sn.detail.total =
                                 sn.cube.event_count(apps.as_deref(), models.as_deref());
                             detail_stale = sn.filter_gen != gen_now;
                             sn.filter_gen = gen_now;
+                            cube_refused = !(vm_applied && history_applied);
                         }
                         self.prune_filters();
                         if detail_stale && !self.window_hidden {
@@ -1225,6 +1342,9 @@ impl Component for Shell {
                 };
                 self.last_error = None;
                 self.scanning = false;
+                // A new snapshot changes the history detail card's daily trend
+                // underneath the mounted canvas — force one repaint.
+                self.history_trend.inv.invalidate();
                 // Sources is tiny (20 rows) so prefetch it once; Prices (5,000
                 // rows) loads lazily on navigation to keep idle RAM lean.
                 if self.snap.is_some() && !self.prefetched {
@@ -1260,6 +1380,16 @@ impl Component for Shell {
                         self.refresh_gen += 1;
                         arm_refresh(context, self.refresh_gen, self.config.refresh_secs);
                     }
+                }
+                // The in-memory re-aim above was refused: the table would keep
+                // the fold / window the user just switched away from, so take
+                // the SQL path once. Its LoadReq carries the current
+                // `smart_merge`, so the landed snapshot matches every re-aim
+                // condition and cannot fall back into this branch again.
+                if cube_refused && !self.scanning {
+                    self.views_stale = true;
+                    self.scanning = false;
+                    self.reload_views(context);
                 }
             }
             Msg::Failed(e) => {
@@ -2013,6 +2143,58 @@ impl Component for Shell {
             // observer already dedupes, so landing here always rebuilds.
             Msg::SetOverviewCols(n) => self.overview_cols = n.clamp(1, pages::WIDTH_TIERS),
             Msg::SetTableWidth(w) => self.table_w = w,
+            Msg::SetHistoryWidth(w) => self.history_w = w,
+            Msg::SetSmartMerge(on) => {
+                self.config.smart_merge = on;
+                self.config.save();
+                // Row keys change with the merge flag — the old selection no
+                // longer names anything.
+                self.history_sel = None;
+                self.history_trend.inv.invalidate();
+                // Nothing landed yet: the startup load is still in flight and
+                // `Msg::Loaded` re-aims at the flag this write saved, so a
+                // second load here would only race it (two Loaded, two scans).
+                if self.snap.is_none() {
+                    return;
+                }
+                // Re-fold in place from the cube (no scan, no SQL); the flag is
+                // the only thing that moved.
+                let (apps, models) = (self.app_filter.clone(), self.model_filter.clone());
+                let devices = self.device_filter.clone();
+                let range = self.range;
+                let applied = self.snap.as_mut().is_some_and(|s| {
+                    s.history.apply_cube_for(
+                        &s.cube,
+                        s.identities.as_slice(),
+                        range,
+                        apps.as_deref(),
+                        models.as_deref(),
+                        devices.as_deref(),
+                        on,
+                    )
+                });
+                if !applied {
+                    // The cube can't answer this window exactly: the SQL path,
+                    // in the background.
+                    self.views_stale = true;
+                    self.scanning = false;
+                    self.reload_views(context);
+                }
+            }
+            Msg::HistoryDim(dim) => {
+                self.history_dim = dim;
+                // Keys are per-dimension — a selection made in one names
+                // nothing in another.
+                self.history_sel = None;
+                self.history_trend.inv.invalidate();
+            }
+            Msg::HistorySort(key) => self.history_sort = self.history_sort.toggle(key),
+            Msg::HistoryQuery(q) => self.history_query = q,
+            Msg::HistorySelect(key) => {
+                self.history_sel = key;
+                // The detail card's daily trend now belongs to another row.
+                self.history_trend.inv.invalidate();
+            }
             Msg::PriceQuery(q) => {
                 self.price_query = q;
                 self.refresh_price_view();
@@ -2100,6 +2282,7 @@ impl Component for Shell {
                 self.page = match tag.as_deref() {
                     Some("速度" | "Speed" | "speed") => Page::Speed,
                     Some("明细" | "Details" | "detail") => Page::Detail,
+                    Some("历史" | "History" | "history") => Page::History,
                     Some("配额" | "Quota" | "quota") => Page::Quota,
                     Some("设备" | "Devices" | "devices") => Page::Devices,
                     Some("数据源" | "Sources" | "sources") => Page::Sources,
@@ -2114,6 +2297,12 @@ impl Component for Shell {
                 if self.page != prev {
                     diag!("[nav] {prev:?} → {:?}", self.page);
                     self.start_flight(prev, context);
+                    // Both canvases are mounted while the flight runs, so the
+                    // outgoing page's crosshair / tooltip / armed dwell timer
+                    // would otherwise survive into the new page (or come back
+                    // as a ghost on the old one).
+                    Self::clear_trend(&self.trend);
+                    Self::clear_trend(&self.history_trend);
                 }
                 // Sources/Prices tables: the prefetched copy renders at once
                 // (stale-while-revalidate); this light query only tops it up.
@@ -2186,7 +2375,8 @@ impl Component for Shell {
             }
             Msg::TrendHover(x) => {
                 diag!("[trend] hover x={x}");
-                let sh = &self.trend.shared;
+                let handle = self.trend_handle();
+                let sh = &handle.shared;
                 let (w, n) = (sh.width.get(), sh.count.get());
                 // Index under the pointer; unchanged → no repaint churn.
                 let idx = if w > 0.0 && n > 0 {
@@ -2206,23 +2396,24 @@ impl Component for Shell {
                             Msg::TrendTip(i)
                         });
                     }
-                    self.trend.inv.invalidate();
+                    handle.inv.invalidate();
                 }
             }
             Msg::TrendTip(i) => {
-                let sh = &self.trend.shared;
+                let handle = self.trend_handle();
+                let sh = &handle.shared;
                 if sh.pending.get() == Some(i) && sh.hover.get() == Some(i) {
                     sh.tip.set(Some(i));
-                    self.trend.inv.invalidate();
+                    handle.inv.invalidate();
                 }
             }
             Msg::TrendLeave => {
-                let sh = &self.trend.shared;
-                sh.pending.set(None);
-                sh.tip.set(None);
-                if sh.hover.take().is_some() {
-                    self.trend.inv.invalidate();
-                }
+                // Both canvases, not just the one the current page routes to:
+                // during a nav flight a leave from the outgoing page would
+                // otherwise land on the incoming page's handle and leave the
+                // old crosshair / tooltip (and its armed dwell timer) behind.
+                Self::clear_trend(&self.trend);
+                Self::clear_trend(&self.history_trend);
             }
             Msg::HeatHover(x, y) => {
                 let sh = &self.heat.shared;
@@ -2258,7 +2449,10 @@ impl Component for Shell {
             Msg::SetTrendLine(on) => {
                 self.config.trend_line = on;
                 self.config.save();
+                // Both trend canvases read the flag: the overview card and the
+                // history page's detail card.
                 self.trend.inv.invalidate();
+                self.history_trend.inv.invalidate();
             }
             Msg::RefreshPrices => self.spawn_price_refresh(context),
             Msg::SetHeatMetric(key) => {
@@ -2420,6 +2614,7 @@ impl Component for Shell {
                     KeyedView::new("overview", item(t!("总览"), Page::Overview)),
                     KeyedView::new("speed", item(t!("速度"), Page::Speed)),
                     KeyedView::new("detail", item(t!("明细"), Page::Detail)),
+                    KeyedView::new("history", item(t!("历史"), Page::History)),
                     KeyedView::new("quota", item(t!("配额"), Page::Quota)),
                     KeyedView::new("devices", item(t!("设备"), Page::Devices)),
                     KeyedView::new("sources", item(t!("数据源"), Page::Sources)),
@@ -2462,7 +2657,7 @@ impl Component for Shell {
             open: self.open_menu,
         };
         let chrome: View = match (self.page, snap) {
-            (Page::Overview | Page::Speed | Page::Detail, Some(s)) => {
+            (Page::Overview | Page::Speed | Page::Detail | Page::History, Some(s)) => {
                 filter_chrome(s, theme, &chrome_state, context)
             }
             _ => Border::new().into(),
@@ -2488,7 +2683,7 @@ impl Component for Shell {
         // closed → an empty background-less Border (XAML skips hit-testing
         // null-background elements, so it never swallows clicks).
         let overlay: View = match (self.page, snap, self.open_menu) {
-            (Page::Overview | Page::Speed | Page::Detail, Some(s), Some(kind)) => {
+            (Page::Overview | Page::Speed | Page::Detail | Page::History, Some(s), Some(kind)) => {
                 dropdown_overlay(s, theme, &chrome_state, kind, context)
             }
             _ => Border::new().grid_row(3).into(),
@@ -2583,7 +2778,10 @@ impl Component for Shell {
             ),
         ];
         if self.open_menu.is_some()
-            && matches!(self.page, Page::Overview | Page::Speed | Page::Detail)
+            && matches!(
+                self.page,
+                Page::Overview | Page::Speed | Page::Detail | Page::History
+            )
         {
             root.push(KeyedView::new(
                 "backdrop",
@@ -2853,6 +3051,23 @@ impl Shell {
                     ruler: &self.table_rulers[0],
                 },
             ),
+            Page::History => history_page(
+                snap,
+                theme,
+                context,
+                &HistoryArgs {
+                    scanning: self.scanning,
+                    smart_merge: self.config.smart_merge,
+                    dim: self.history_dim,
+                    sort: self.history_sort,
+                    query: &self.history_query,
+                    selected: self.history_sel.as_deref(),
+                    width: self.history_w,
+                    ruler: &self.history_ruler,
+                    trend: &self.history_trend,
+                    trend_avg: self.config.trend_line,
+                },
+            ),
             Page::Quota => quota_page(snap, theme, &self.quota_collapsed, context),
             Page::Devices => devices_page(
                 snap,
@@ -2910,7 +3125,9 @@ impl Shell {
     /// change rescales the rhythm (the list pages used a hardcoded 10).
     fn page_gap(&self, page: Page) -> f64 {
         match page {
-            Page::Overview | Page::Speed | Page::Settings | Page::Devices => self.theme.section_gap,
+            Page::Overview | Page::Speed | Page::History | Page::Settings | Page::Devices => {
+                self.theme.section_gap
+            }
             _ => self.theme.gap,
         }
     }
@@ -3004,6 +3221,33 @@ impl Shell {
         self.layer_hosts[old].reset();
         self.block_hosts[old].iter().for_each(LayerHost::reset);
         self.rest_idx = new;
+    }
+
+    /// The trend canvas the pointer messages belong to — the History page has
+    /// its own handle, so a hover there must not move the overview's
+    /// crosshair (and vice versa).
+    fn trend_handle(&self) -> widgets::TrendHandle {
+        if self.page == Page::History {
+            self.history_trend.clone()
+        } else {
+            self.trend.clone()
+        }
+    }
+
+    /// Drop one trend canvas's hover / tooltip / dwell state. Both handles are
+    /// mounted during a nav flight, so a pointer that leaves the outgoing page
+    /// has to be scrubbed from each of them; only a canvas that was actually
+    /// showing something is invalidated.
+    fn clear_trend(handle: &widgets::TrendHandle) {
+        let sh = &handle.shared;
+        let dirty =
+            sh.hover.get().is_some() || sh.tip.get().is_some() || sh.pending.get().is_some();
+        sh.hover.set(None);
+        sh.tip.set(None);
+        sh.pending.set(None);
+        if dirty {
+            handle.inv.invalidate();
+        }
     }
 
     /// Recompute the rows the prices page shows from the search state.
@@ -3195,9 +3439,13 @@ impl Shell {
                 apps: self.app_filter.clone(),
                 models: self.model_filter.clone(),
                 devices: self.device_filter.clone(),
+                smart_merge: self.config.smart_merge,
                 force_prices: false,
                 force_views,
                 prev_cube,
+                // A scan can ingest new spellings, so this one always re-reads
+                // the identity table; the field is filled for uniformity.
+                prev_identities: self.snap.as_ref().map(|s| Arc::clone(&s.identities)),
                 filter_gen: self.filter_gen,
                 scan: true,
                 sources,
@@ -3232,9 +3480,12 @@ impl Shell {
                 apps: self.app_filter.clone(),
                 models: self.model_filter.clone(),
                 devices: self.device_filter.clone(),
+                smart_merge: self.config.smart_merge,
                 force_prices: false,
                 force_views,
                 prev_cube,
+                // No scan here, so the identity table cannot have moved.
+                prev_identities: self.snap.as_ref().map(|s| Arc::clone(&s.identities)),
                 filter_gen: self.filter_gen,
                 scan: false,
                 sources: None,
@@ -3260,6 +3511,7 @@ impl Shell {
         let (apps, models) = (self.app_filter.clone(), self.model_filter.clone());
         let devices = self.device_filter.clone();
         let range = self.range;
+        let smart_merge = self.config.smart_merge;
         let t_fold = std::time::Instant::now();
         let applied = self.snap.as_mut().is_some_and(|s| {
             let ok = s.vm.apply_cube_for(
@@ -3269,6 +3521,18 @@ impl Shell {
                 models.as_deref(),
                 devices.as_deref(),
             );
+            // History folds out of the same cube under the same scope; a
+            // declined fold must take the same SQL fallback as `vm`.
+            let ok = ok
+                && s.history.apply_cube_for(
+                    &s.cube,
+                    s.identities.as_slice(),
+                    range,
+                    apps.as_deref(),
+                    models.as_deref(),
+                    devices.as_deref(),
+                    smart_merge,
+                );
             if ok && filters_changed {
                 s.detail.total = s.cube.event_count(apps.as_deref(), models.as_deref());
             }
