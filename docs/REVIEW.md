@@ -2412,3 +2412,27 @@
   - **Rust 主工作区**：`cargo fmt --all -- --check`（`0.70 s`）0 差异；`cargo clippy --workspace --all-targets --locked -- -D warnings`（`3.09 s`）0 告警；`cargo test --workspace --locked` 全绿 **`201 passed / 0 failed / 4 ignored`**（较 449 缩减 **-55.2%**，原 449 项逻辑 100% 保留执行：cli `3+6`、core `153+4 ign`、ffi `1`、setup `5`、ui `33`；`core` 默认线程 `11.04 s → 7.83 s`，4 线程 `3.71 s`）。
   - **`integrations/model-router`**：裸模块调用 `tests.test_controls` + `tests.test_service_windows`（无 `PYTHONPATH`）`9 tests / 0.69 s` 通过；全量 `python -m unittest discover -s tests -p 'test_*.py'` 全绿 **`192 tests（10 opt-in kernel skipped）/ 49.18 s`**（较基线 483 项 / `149.67 s` 缩减 **-60.2%** 且总耗时 **3.04× 提速**）。
 - **边界**：本次仅重组测试入口与记录审查文档，未改动生产逻辑、未触碰本机正式账本与已安装二进制；随后按主题分 4 批推送至 `origin/main`。
+
+## S196 新增「历史」页面与可选智能归并（2026-12-26）
+
+- **动机**：总览页的占比分布只在 UI 层截断（`pages.rs` 的 `fold(..., 4)`、`take(8)`、`take(3)`），`vm.by_model`/`vm.by_app` 本就是全量，小占比模型却无从单独查看；不同渠道对同一模型的写法不一致（实测账本 108 种写法里就有 `glm-5.3`/`GLM-5.3`/`custom-local:glm-5.3`、`deepseek-v4.1-flash`/`deepseek-v41-flash`/`deepseek-ai/DeepSeek-V4.1-Flash` 等）会把同一模型拆成多行。
+- **范围**：
+  1. **core**（新增 `crates/core/src/history.rs` 2180 行；`cube.rs` +189、`store/query.rs` +24、`store/mod.rs` +3、`lib.rs` +1）：`ModelIdentity` + `Store::model_identities`；`MergeMap`（L1 同一非空 `pricing_model` 归并、L2 去渠道前缀后只留 `[a-z0-9]` 的写法扁平键归并、**护栏**「同一扁平桶出现 ≥2 个不同非空计价键即禁止跨计价键合并」）；`HistoryMetrics`/`HistoryVariant`/`HistoryBreakdown`/`HistoryRow`/`HistoryCrossRow`/`HistoryVm`；`fold_history`；`Cube::history_parts_for`/`history_parts_with`/`peer_history_groups`；`Store::history_from_cube_for`（cube 优先，拒答时走 SQL 回落并按小时精度并入对端）；`Group`/`Raw` 新增 `unpriced`（口径与 `Store::unpriced_models` 一致）。零 schema 变更、零迁移、`MODEL_EXPR` 未改、既有折叠与 SQL 语义未改。
+  2. **UI**（新增 `crates/ui/src/pages/history.rs` 1731 行；`main.rs` +278、`i18n.rs` +73、`config.rs` +21、`pages.rs` +19）：5 个顶层块 —— 页头（范围 SelectorBar）／KPI 条（6 张 `stat_card`，3+3）／控制条（维度切换 模型·来源·模型×来源 + 搜索 + 智能归并开关 + 匹配摘要）／主表（可排序表头 + 捕获闭包的虚拟化行 + 440 DIP 限高内滚 + 500 行上限）／详情卡（首末与活跃天数、5 项速率、写法变体表、构成分布 TOP 8 + 其余、每日趋势画布、未计价·对端·仅本机提示）；`Page::History` 插在「明细」之后（前三项位置不变）、中英双语 `Msg::Nav`、`GTT_PAGE=history`、过滤条放行；`Snapshot.history`/`identities`、`refresh_views` 内存重折、`LoadReq.prev_identities` 复用；`config.smart_merge`（默认 false + 老 `ui.json` 迁移单测）；设置页新增「智能归并」开关行。
+- **取舍**：
+  - 归并只作用于展示折叠：默认关闭、持久化在 `ui.json`，不改 `usage_events`/`pricing_model`/`cost_usd`/`daily_rollups`；L1 以项目自己的计价键为权威（同价即同模型），L2 才做大小写/分隔符/渠道前缀无关归并，护栏保证任意两个不同非空计价键永不同行；未计价写法可并入扁平键相同且唯一的计价组（如 `deepseek-v41-flash` → `deepseek-v4.1-flash`），`?` 等无法扁平化的写法永不归并。
+  - 历史数据源选 Cube 内存折叠而非 `daily_rollups`：后者主键只含 `request_model`/`pricing_model`、**丢失原始写法**，无法给出归并透明度；Cube 路径在 UI 线程重折实测 0.6–2.4 ms。
+  - 「最近使用」改为「最后活跃日」并按日期渲染：core 只提供日粒度（`last_ms` 为该日零点），避免为时刻精度再改 Cube。
+  - 表格采用「限高内滚 + 500 行上限」而非分页：详情卡必须留在可视区，同时给 ItemsRepeater 一个有界视口。
+  - 归并拓扑用全库身份表（一次扫描约 0.53 s，只在后台 `load_all` 跑），范围/筛选切换不再重查；纯视图重载复用上一次 `Arc`，复用条件为「无扫描 + 沿用 Cube + 无 `extra_days` + 本机 Cube 模型名全部已在身份表内」（新增 `Cube::local_model_names()` 做覆盖检查，防止刷新后的 Cube 带上本进程未扫描到的新拼写而漏归并）。
+  - 历史页不提供「自定义」入口（本页无日历/时钟盘），仅在当前窗口确为自定义时显示该项。
+  - 归并统计描述**拓扑而非开关**：`MergeStats` 无论归并开或关都按「范围内拼写 → 归并键」统计，开/关数值完全一致，因此默认关闭态的提示能如实显示「可归并 N 组写法」（修复前关闭态恒显示「没有可归并的写法」，等于把开关藏起来；真实账本实测关 = 开 = `108/92/11/16/0`）。
+- **未采纳的建议及理由**：非历史页也照常折叠历史（始终折，避免导航后出现陈旧数据；实测 2 ms 级）；`daily` 稠密化未加跨度上限（当前全库仅 2,026 个每日点）；`MergeMap` 未做跨折叠缓存（折叠总耗时 2 ms 内）；`history_parts_with` 未补 `range.hourly()` 拒答（整日窗口与 SQL 逐小时过滤等价，且 UI 已处理 `apply_cube_for` 返回 `false` 的回落）。
+- **实测对比与全量验证**：
+  - `cargo fmt --all -- --check` 0 差异；`cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0（仅 2 条既存 manifest 告警）；`cargo test --workspace --locked --no-fail-fast`：ui `42 passed`、core `147 passed / 12 failed / 4 ignored`、cli `3+6`、ffi `1`、setup `5`。
+  - core 的 12 项 `peer::tests::*` 失败为**既存环境性失败**：在 HEAD 干净 worktree 复跑得到同样 12 项、同样行号（`141 passed / 12 failed`），根因是本机 external interface 被禁用（`external_interface_disabled`）。
+  - **真实账本独立数值验证**：只读快照（489,563 事件）上用仓库外探针 crate 折叠历史，与独立 Python 对照基线逐行比对 —— 92 模型行 / 121 交叉行 / 14 来源行、写法变体、首末与活跃天数、未计价计数、归并统计（108 写法 → 92 组、11 个多写法组、16 个被吸收写法、0 个被护栏拒绝）全部一致；`span` 与 `OverviewVm.span` 完全相等；非日对齐自定义窗口下 Cube 正确拒答并走 SQL 回落，回落 `span` 仍与 `OverviewVm.span` 相等（`local_only=false`）。差异仅 2 处费用 1e-6 浮点累加顺序 + 3 处未知模型 `?` 的键表示（有意「永不归并」）。
+  - **UI 线程预算**：`apply_cube_for` 全部范围 2.0–2.4 ms、近 30 天 0.8–1.5 ms、今日 0.6–0.7 ms（debug 构建）；单次折叠产物 92 行 / 2,026 个每日点 / 121 条构成分布。
+  - **委员会审查**：3 个独立审查代理（core 正确性与性能 / UI 视觉与交互 / 集成与回归安全）提出 3 条阻断 + 12 条重要 + 11 条建议；阻断与重要项全部修复（含 `Msg::Loaded` 未比 `smart_merge` 的状态不一致、趋势句柄跨页残留、i18n 键带前导 ` · ` 致英文回落、表格卡无高度上限、KPI 半空行、`last_ms` 渲染成 `00:00`、`model_identities` 每次全扫、SQL 回落用过期时区帧、显示名/归并原因两套实现），随后 2 个复核代理复核修复本身。
+- **本机视觉验收**：以 `GTT_DATA_DIR` 隔离副本 + `GTT_UI_TEST_INSTANCE` 并行实例启动（不触碰真实账本与用户正在运行的实例），在设计尺寸下逐项验证导航 10 项、KPI 3+3、控制条（维度/搜索/归并开关/提示）、表格全列与徽标、选中行与详情卡（写法变体表、构成分布、每日趋势画布 tooltip、对端提示）、搜索过滤、归并开/关切换与关闭态提示；验收中发现并修复「关闭态提示恒为没有可归并的写法」这一缺陷。
+- **边界**：GUI 验收跑在隔离副本上，未写入本机正式账本；未改动 schema/迁移/总览页；`blocked` 口径为「全库判定 ∩ 当前范围触及的桶」，UI 文案已按此措辞；未提交 git。
