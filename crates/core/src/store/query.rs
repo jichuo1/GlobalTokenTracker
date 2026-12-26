@@ -812,6 +812,28 @@ impl super::Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// Every raw model spelling in the ledger with its pricing key(s): one
+    /// `MODEL_EXPR` × `pricing_model` row per identity, so the history page's
+    /// smart merge can decide L1 (pricing key) and L2 (spelling) grouping from
+    /// a single full scan. `unpriced_events` uses the same criterion as
+    /// [`Store::unpriced_models`].
+    pub fn model_identities(&self) -> Result<Vec<crate::history::ModelIdentity>> {
+        let mut st = self.conn().prepare(&format!(
+            "SELECT {MODEL_EXPR} AS m, NULLIF(pricing_model,''), COUNT(*), {}
+             FROM usage_events GROUP BY 1, 2 ORDER BY 1, 2",
+            crate::history::UNPRICED_SUM
+        ))?;
+        let rows = st.query_map([], |r| {
+            Ok(crate::history::ModelIdentity {
+                name: r.get(0)?,
+                pricing: r.get(1)?,
+                events: r.get::<_, i64>(2)? as u64,
+                unpriced_events: r.get::<_, i64>(3)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// Per-source health rows for the data-sources page.
     pub fn source_health(&self) -> Result<Vec<SourceHealth>> {
         let mut st = self.conn().prepare(
@@ -1252,7 +1274,7 @@ pub fn speed_exprs() -> String {
 /// `None` → no clause; `Some(list)` → `IN (?,?,…)` bound as params;
 /// `Some(empty)` (user unchecked everything) → `WHERE 0`, an honest empty
 /// result.
-fn scope_where(
+pub(crate) fn scope_where(
     from_ms: Option<i64>,
     to_ms: Option<i64>,
     apps: Option<&[String]>,

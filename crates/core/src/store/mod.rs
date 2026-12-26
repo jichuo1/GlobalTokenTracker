@@ -8,6 +8,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 
 pub use cursor::{CursorAction, CursorMeta, FileCursor, tail_fingerprint};
+/// Shared by the history page's SQL fallback so its scope filter can never
+/// drift from the overview's.
+pub(crate) use query::scope_where;
 pub use query::{
     AppSummary, ArchiveReport, DailyRow, EventRow, MODEL_EXPR, PriceQuote, PriceRow, QuotaRow,
     ShareRow, SourceHealth, Totals, filter_price_indices, filter_prices, speed_exprs,

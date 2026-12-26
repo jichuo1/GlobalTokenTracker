@@ -69,6 +69,11 @@ struct Group {
     decode_out: u64,
     /// `timed_ms - ttft_ms` summed on those events.
     decode_ms: u64,
+    /// Events that resolved to no price — the `Store::unpriced_models`
+    /// criterion (`pricing_model IS NULL AND cost_source='unpriced'`), so the
+    /// history page can badge a row without a second scan. Peers export no
+    /// such split and fill 0.
+    unpriced: u64,
 }
 
 impl Group {
@@ -163,6 +168,8 @@ struct Raw {
     ttft_ms: u64,
     decode_out: u64,
     decode_ms: u64,
+    /// Unpriced events in this group (see [`Group::unpriced`]).
+    unpriced: u64,
 }
 
 impl Cube {
@@ -305,6 +312,8 @@ impl Cube {
                 ttft_ms: c[14],
                 decode_out: c[15],
                 decode_ms: c[16],
+                // Peer summaries carry no unpriced split — zero, not a guess.
+                unpriced: 0,
             };
             let key = (group.day, group.app, group.model, device);
             match days.get_mut(&key) {
@@ -367,6 +376,7 @@ impl Cube {
                 ttft_ms: r.ttft_ms,
                 decode_out: r.decode_out,
                 decode_ms: r.decode_ms,
+                unpriced: r.unpriced,
             });
         }
     }
@@ -439,6 +449,24 @@ impl Cube {
         let mut v: Vec<String> = live
             .iter()
             .map(|&i| self.apps[usize::from(i)].clone())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Distinct display-model names from this ledger's own device only. Peer
+    /// groups carry spellings the local identity table never saw, so a caller
+    /// checking identity coverage has to leave them out.
+    pub fn local_model_names(&self) -> Vec<String> {
+        let live: BTreeSet<u16> = self
+            .groups
+            .iter()
+            .filter(|g| g.device == 0)
+            .map(|g| g.model)
+            .collect();
+        let mut v: Vec<String> = live
+            .iter()
+            .map(|&i| self.models[usize::from(i)].clone())
             .collect();
         v.sort();
         v
@@ -891,6 +919,142 @@ impl Cube {
         parts
     }
 
+    /// The history page's range/filter-dependent fold: per-model, per-tool and
+    /// model×tool rows over the day-level groups. Same range/filter/device
+    /// semantics as [`Cube::overview_parts_for`] — `None` when this cube cannot
+    /// answer exactly (a range edge that is not a day boundary in this frame,
+    /// or `Today`'s groups are from yesterday), so the caller falls back to SQL.
+    /// `merge = None` folds one row per raw spelling.
+    pub fn history_parts_for(
+        &self,
+        range: Range,
+        apps: Option<&[String]>,
+        models: Option<&[String]>,
+        devices: Option<&[String]>,
+        merge: Option<&crate::history::MergeMap>,
+    ) -> Option<crate::history::HistoryParts> {
+        self.history_parts_with(range, apps, models, devices, merge, merge.is_some())
+    }
+
+    /// [`Cube::history_parts_for`] with the merge switch decoupled from the
+    /// identity table: `apply_merge = false` still reads per-spelling pricing
+    /// keys out of `merge` but keeps one row per raw spelling.
+    pub(crate) fn history_parts_with(
+        &self,
+        range: Range,
+        apps: Option<&[String]>,
+        models: Option<&[String]>,
+        devices: Option<&[String]>,
+        merge: Option<&crate::history::MergeMap>,
+        apply_merge: bool,
+    ) -> Option<crate::history::HistoryParts> {
+        use crate::history::{FoldCfg, fold_history};
+        let lo = self.bound(range.start_ms())?;
+        let hi = self.bound(range.end_ms())?;
+        let today_idx = self.aligned_day(day_start_ms(0))?;
+        if today_idx != self.today_day {
+            return None;
+        }
+        let (app_ok, model_ok) = (self.app_mask(apps), self.model_mask(models));
+        let device_ok = self.device_mask(devices);
+        let bounded = lo.is_some() || hi.is_some();
+        let groups = self
+            .groups
+            .iter()
+            .filter(|g| {
+                app_ok[usize::from(g.app)]
+                    && model_ok[usize::from(g.model)]
+                    && device_ok[usize::from(g.device)]
+            })
+            .filter(|g| {
+                if g.day == NO_DAY {
+                    return !bounded;
+                }
+                lo.is_none_or(|l| g.day >= l) && hi.is_none_or(|h| g.day < h)
+            })
+            .map(hist_group);
+        let cfg = FoldCfg {
+            apps: &self.apps,
+            models: &self.models,
+            merge,
+            apply_merge,
+            off_ms: self.off_ms,
+            lo,
+            hi,
+            today: self.today_day,
+            local_only: unknown_device(&self.devices, devices),
+        };
+        Some(fold_history(groups, &cfg))
+    }
+
+    /// Peers' groups for the SQL fallback, filtered at their native hour
+    /// precision and bucketed into the `off_ms` day frame — the same
+    /// `[start, end)` test [`Cube::peer_fold`] applies. The caller passes the
+    /// frame explicitly because the SQL fallback answers in the **current**
+    /// system frame (the cube's own frame may be stale after a DST shift or a
+    /// timezone change, which is exactly when the fallback runs); peers must
+    /// land in the same day frame as the local scan. Indices are this cube's
+    /// app/model tables; `unpriced` is always 0 (peers export no such split).
+    pub(crate) fn peer_history_groups(
+        &self,
+        range: Range,
+        apps: Option<&[String]>,
+        models: Option<&[String]>,
+        devices: Option<&[String]>,
+        off_ms: i64,
+    ) -> Vec<crate::history::HistGroup> {
+        let (start, end) = (range.start_ms(), range.end_ms());
+        let (app_ok, model_ok) = (self.app_mask(apps), self.model_mask(models));
+        let device_ok = self.device_mask(devices);
+        let mut out = Vec::new();
+        for p in &self.peer_hours {
+            let g = &p.group;
+            if !app_ok[usize::from(g.app)]
+                || !model_ok[usize::from(g.model)]
+                || !device_ok[usize::from(g.device)]
+            {
+                continue;
+            }
+            let day = match p.start_ms {
+                None => {
+                    if start.is_some() || end.is_some() {
+                        continue;
+                    }
+                    None
+                }
+                Some(ms) => {
+                    if start.is_some_and(|s| ms < s) || end.is_some_and(|e| ms >= e) {
+                        continue;
+                    }
+                    Some(day_index(off_ms, ms))
+                }
+            };
+            let mut h = hist_group(g);
+            h.day = day;
+            out.push(h);
+        }
+        out
+    }
+
+    /// The fixed local UTC offset (ms) this cube's day frame was built with.
+    /// Test-only accessor: the history SQL fallback deliberately reads
+    /// [`current_offset_ms`] instead, because a stale cube frame is precisely
+    /// when it runs.
+    #[cfg(test)]
+    pub(crate) fn offset_ms(&self) -> i64 {
+        self.off_ms
+    }
+
+    /// This cube's interned tool names, indexed by `Group::app`.
+    pub(crate) fn app_table(&self) -> &[String] {
+        &self.apps
+    }
+
+    /// This cube's interned display-model names, indexed by `Group::model`.
+    pub(crate) fn model_table(&self) -> &[String] {
+        &self.models
+    }
+
     /// A range edge as a day index; the outer `None` = not a day boundary in
     /// this cube's frame, the inner `None` = unbounded.
     fn bound(&self, ms: Option<i64>) -> Option<Option<i32>> {
@@ -954,6 +1118,41 @@ fn mask(names: &[String], filter: Option<&[String]>) -> Vec<bool> {
     }
 }
 
+/// A device filter naming an id this cube has never seen — its peer groups
+/// cannot be folded, so a history view must say so (`local_only`).
+pub(crate) fn unknown_device(known: &[String], filter: Option<&[String]>) -> bool {
+    filter.is_some_and(|list| list.iter().any(|id| !known.iter().any(|k| k == id)))
+}
+
+/// A day-level group in the history fold's shape.
+fn hist_group(g: &Group) -> crate::history::HistGroup {
+    crate::history::HistGroup {
+        day: (g.day != NO_DAY).then_some(g.day),
+        app: g.app,
+        model: g.model,
+        device: g.device,
+        events: g.events,
+        input: g.input,
+        output: g.output,
+        reasoning: g.reasoning,
+        cache_read: g.cache_read,
+        cache_write: g.cache_write,
+        unclassified: g.unclassified,
+        credits: g.credits,
+        cost: g.cost,
+        active_ms: g.active_ms,
+        speed_in: g.speed_in,
+        speed_out: g.speed_out,
+        speed_ms: g.speed_ms,
+        speed_est_ms: g.speed_est_ms,
+        prefill_in: g.prefill_in,
+        ttft_ms: g.ttft_ms,
+        decode_out: g.decode_out,
+        decode_ms: g.decode_ms,
+        unpriced: g.unpriced,
+    }
+}
+
 /// The device index of this ledger's own device.
 const LOCAL: u16 = 0;
 
@@ -977,6 +1176,7 @@ fn merge_group(into: &mut Group, g: &Group) {
     into.ttft_ms += g.ttft_ms;
     into.decode_out += g.decode_out;
     into.decode_ms += g.decode_ms;
+    into.unpriced += g.unpriced;
 }
 
 fn add_app(by_app: &mut BTreeMap<u16, AppSummary>, names: &[String], g: &Group) {
@@ -1071,7 +1271,7 @@ fn now_ms() -> i64 {
     crate::store::now_ms()
 }
 
-fn day_index(off_ms: i64, ms: i64) -> i32 {
+pub(crate) fn day_index(off_ms: i64, ms: i64) -> i32 {
     (ms + off_ms).div_euclid(DAY_MS) as i32
 }
 
@@ -1152,13 +1352,15 @@ fn query_groups(store: &Store, off_ms: i64, days: Option<&BTreeSet<i64>>) -> Res
         }
     };
     let speed = crate::store::speed_exprs();
+    let unpriced = crate::history::UNPRICED_SUM;
     let mut st = store.conn().prepare(&format!(
         "SELECT (ts_start + {off_ms}) / {DAY_MS} AS d, app, {MODEL_EXPR} AS m, COUNT(*),
                 COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
                 COALESCE(SUM(reasoning_tokens),0), COALESCE(SUM(cache_read_tokens),0),
                 COALESCE(SUM(cache_write_5m_tokens+cache_write_1h_tokens),0),
                 COALESCE(SUM(credits),0), COALESCE(SUM(cost_usd),0), COALESCE(SUM(active_ms),0),
-                COALESCE(SUM(duration_ms),0), COALESCE(SUM(unclassified_tokens),0), {speed}
+                COALESCE(SUM(duration_ms),0), COALESCE(SUM(unclassified_tokens),0), {speed},
+                {unpriced}
          FROM usage_events {filter} GROUP BY d, app, m"
     ))?;
     let rows = st.query_map(rusqlite::params_from_iter(params.iter()), |r| {
@@ -1185,6 +1387,7 @@ fn query_groups(store: &Store, off_ms: i64, days: Option<&BTreeSet<i64>>) -> Res
             ttft_ms: r.get::<_, i64>(19)? as u64,
             decode_out: r.get::<_, i64>(20)? as u64,
             decode_ms: r.get::<_, i64>(21)? as u64,
+            unpriced: r.get::<_, i64>(22)? as u64,
         })
     })?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
