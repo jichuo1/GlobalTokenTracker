@@ -69,29 +69,29 @@ impl ShareRow {
     /// Mean output throughput in tokens/s — the headline "speed" figure;
     /// `None` when no event timed.
     pub fn output_tps(&self) -> Option<f64> {
-        (self.speed_ms > 0).then(|| self.speed_out as f64 / self.speed_ms as f64 * 1000.0)
+        (self.speed_ms > 0).then_some(self.speed_out as f64 / self.speed_ms as f64 * 1000.0)
     }
 
     /// Mean input throughput (call-level prompt rate) in tokens/s.
     pub fn input_tps(&self) -> Option<f64> {
-        (self.speed_ms > 0).then(|| self.speed_in as f64 / self.speed_ms as f64 * 1000.0)
+        (self.speed_ms > 0).then_some(self.speed_in as f64 / self.speed_ms as f64 * 1000.0)
     }
 
     /// Mean total throughput — (input + output) / timed span.
     pub fn total_tps(&self) -> Option<f64> {
         (self.speed_ms > 0)
-            .then(|| (self.speed_in + self.speed_out) as f64 / self.speed_ms as f64 * 1000.0)
+            .then_some((self.speed_in + self.speed_out) as f64 / self.speed_ms as f64 * 1000.0)
     }
 
     /// Prefill rate — input tokens per TTFT second, over events reporting
     /// `ttft_ms`. `None` when no event carries it.
     pub fn prefill_tps(&self) -> Option<f64> {
-        (self.ttft_ms > 0).then(|| self.prefill_in as f64 / self.ttft_ms as f64 * 1000.0)
+        (self.ttft_ms > 0).then_some(self.prefill_in as f64 / self.ttft_ms as f64 * 1000.0)
     }
 
     /// Generation-only rate — output tokens per (timed − TTFT) second.
     pub fn decode_tps(&self) -> Option<f64> {
-        (self.decode_ms > 0).then(|| self.decode_out as f64 / self.decode_ms as f64 * 1000.0)
+        (self.decode_ms > 0).then_some(self.decode_out as f64 / self.decode_ms as f64 * 1000.0)
     }
 
     /// Share of the timed span that was timestamp-estimated (0.0–1.0).

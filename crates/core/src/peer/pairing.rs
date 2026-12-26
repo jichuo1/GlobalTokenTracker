@@ -468,8 +468,8 @@ pub fn pair_mutual(
     registry.save_paired(&device, token)?;
     // The pairing stands either way; the reciprocal step only adds the
     // other direction.
-    let mutual = if grant["reciprocal"].as_bool() == Some(true) {
-        match &offer {
+    let mutual = grant["reciprocal"].as_bool() == Some(true)
+        && match &offer {
             Some(offer) => {
                 offer_reciprocal(&mut wire, &registry, offer, &device.name, now).unwrap_or(false)
             }
@@ -477,10 +477,7 @@ pub fn pair_mutual(
                 let _ = wire.send_json(&json!({"reciprocal": null}));
                 false
             }
-        }
-    } else {
-        false
-    };
+        };
     wire.stream.close(0);
     Ok(Ok(Paired { device, mutual }))
 }

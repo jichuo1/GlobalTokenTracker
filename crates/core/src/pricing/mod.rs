@@ -741,12 +741,10 @@ pub fn compute_at(ev: &UsageEvent, p: &Price, threshold: u64) -> f64 {
     } else {
         p.output
     };
-    let cw_1h = p.tier_1h_cache_write.unwrap_or_else(|| {
-        if p.cache_write > 0.0 {
-            p.cache_write * 2.0 / 1.25
-        } else {
-            p.input * 2.0
-        }
+    let cw_1h = p.tier_1h_cache_write.unwrap_or(if p.cache_write > 0.0 {
+        p.cache_write * 2.0 / 1.25
+    } else {
+        p.input * 2.0
     });
     let cw_5m = if p.cache_write > 0.0 {
         p.cache_write

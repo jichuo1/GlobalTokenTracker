@@ -155,7 +155,7 @@ pub fn speed_page(
         timed += r.speed_ms;
         estimated += r.speed_est_ms;
     }
-    let overall = (timed > 0).then(|| output as f64 / timed as f64 * 1000.0);
+    let overall = (timed > 0).then_some(output as f64 / timed as f64 * 1000.0);
     let name = |r: &ShareRow| {
         if args.by_app {
             app_display(&r.name).to_string()
