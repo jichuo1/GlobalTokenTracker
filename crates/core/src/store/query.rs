@@ -834,6 +834,47 @@ impl super::Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// Check whether every `(MODEL_EXPR, pricing_model)` identity present on
+    /// `days` (in the `off_ms` local-day frame) is already covered by `prev`.
+    ///
+    /// Uses `idx_events_time` over only the dirty days (~1 ms) instead of a
+    /// full `usage_events` table scan (~530 ms on 500k rows). Returning `false`
+    /// tells the caller a new spelling or new pricing key entered on those days
+    /// so it must run [`Store::model_identities`].
+    pub fn identities_cover_days(
+        &self,
+        prev: &[crate::history::ModelIdentity],
+        days: &std::collections::BTreeSet<i64>,
+        off_ms: i64,
+    ) -> Result<bool> {
+        if days.is_empty() {
+            return Ok(true);
+        }
+        let known: std::collections::HashSet<(&str, Option<&str>)> = prev
+            .iter()
+            .map(|id| {
+                (
+                    id.name.as_str(),
+                    id.pricing.as_deref().filter(|p| !p.is_empty()),
+                )
+            })
+            .collect();
+        let (filter, params) = crate::cube::days_where_clause(days, off_ms);
+        let mut st = self.conn().prepare(&format!(
+            "SELECT DISTINCT {MODEL_EXPR} AS m, NULLIF(pricing_model,'')
+             FROM usage_events {filter}"
+        ))?;
+        let mut rows = st.query(rusqlite::params_from_iter(params.iter()))?;
+        while let Some(r) = rows.next()? {
+            let name: String = r.get(0)?;
+            let pricing: Option<String> = r.get(1)?;
+            if !known.contains(&(name.as_str(), pricing.as_deref())) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Per-source health rows for the data-sources page.
     pub fn source_health(&self) -> Result<Vec<SourceHealth>> {
         let mut st = self.conn().prepare(

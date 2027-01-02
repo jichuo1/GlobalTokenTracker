@@ -21,7 +21,9 @@ use windows_reactor::*;
 
 mod history;
 mod speed;
-pub use history::{HistoryArgs, HistoryDim, HistorySort, HistorySortKey, history_page};
+pub use history::{
+    HistoryArgs, HistoryCache, HistoryDim, HistorySort, HistorySortKey, history_page, page_size_for,
+};
 pub use speed::{SpeedArgs, SpeedMetric, speed_page};
 
 pub fn keyed(views: Vec<View>) -> impl Iterator<Item = KeyedView> {

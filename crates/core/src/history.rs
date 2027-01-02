@@ -31,10 +31,18 @@ use crate::cube::{Cube, civil_date, day_index, unknown_device};
 use crate::store::{MODEL_EXPR, Store, Totals, scope_where, speed_exprs};
 use crate::viewmodel::{Range, TrendBucket};
 use anyhow::Result;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 const DAY_MS: i64 = 86_400_000;
+
+/// Upper bound on day span for zero-filling gaps in [`HistoryRow::daily`].
+/// Spans up to 10 years keep contiguous zero-filled daily buckets; beyond that
+/// (e.g. a corrupted epoch-seconds-as-ms timestamp landing in 1970 or 9999)
+/// `daily` keeps only active days so a single bad event can never trigger a
+/// multi-million-point OOM allocation while sums and `active_days` stay exact.
+pub const MAX_DENSE_DAILY_SPAN: i64 = 3_660;
 
 /// The unpriced criterion, verbatim from `Store::unpriced_models`' `WHERE`, as
 /// a per-group `SUM`. Shared by the cube scan, the identity scan and the SQL
@@ -317,6 +325,16 @@ impl MergeMap {
         }
     }
 
+    /// Allocation- and leak-free variant of [`MergeMap::key_of`]: borrows known
+    /// keys straight out of the map and builds an owned `R:<raw>` without
+    /// touching the global fallback cache for peer-only spellings.
+    pub fn key_of_cow<'a>(&'a self, raw: &str) -> Cow<'a, str> {
+        match self.keys.get(raw) {
+            Some(k) => Cow::Borrowed(k.as_str()),
+            None => Cow::Owned(format!("R:{raw}")),
+        }
+    }
+
     /// Display name for a merge key, **whole-ledger scope**: the pricing key
     /// when the key has one, else the spelling with the most events in the
     /// identity table. Shares [`display_name`] with the fold's in-range row
@@ -517,7 +535,24 @@ impl HistoryVm {
         merge_on: bool,
     ) -> bool {
         let map = MergeMap::build(identities);
-        let Some(p) = cube.history_parts_with(range, apps, models, devices, Some(&map), merge_on)
+        self.apply_cube_with_map(cube, &map, range, apps, models, devices, merge_on)
+    }
+
+    /// [`HistoryVm::apply_cube_for`] reusing a pre-built [`MergeMap`] — avoids
+    /// rebuilding the whole-ledger merge topology on every range, filter or
+    /// smart-merge switch on the UI thread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_cube_with_map(
+        &mut self,
+        cube: &Cube,
+        map: &MergeMap,
+        range: Range,
+        apps: Option<&[String]>,
+        models: Option<&[String]>,
+        devices: Option<&[String]>,
+        merge_on: bool,
+    ) -> bool {
+        let Some(p) = cube.history_parts_with(range, apps, models, devices, Some(map), merge_on)
         else {
             return false;
         };
@@ -643,7 +678,7 @@ struct RowDraft {
 }
 
 fn cost_desc(a: f64, b: f64) -> std::cmp::Ordering {
-    b.partial_cmp(&a).unwrap_or(std::cmp::Ordering::Equal)
+    b.total_cmp(&a)
 }
 
 fn add_metrics(m: &mut HistoryMetrics, g: &HistGroup) {
@@ -710,16 +745,17 @@ fn intern_key(
     keys: &mut Vec<String>,
     index: &mut HashMap<String, usize>,
 ) -> usize {
-    let k = match (cfg.merge, cfg.apply_merge) {
-        (Some(m), true) => m.key_of(raw).to_string(),
-        _ => format!("R:{raw}"),
+    let k: Cow<'_, str> = match (cfg.merge, cfg.apply_merge) {
+        (Some(m), true) => m.key_of_cow(raw),
+        _ => Cow::Owned(format!("R:{raw}")),
     };
-    if let Some(&i) = index.get(&k) {
+    if let Some(&i) = index.get(k.as_ref()) {
         return i;
     }
+    let owned = k.into_owned();
     let i = keys.len();
-    keys.push(k.clone());
-    index.insert(k, i);
+    keys.push(owned.clone());
+    index.insert(owned, i);
     i
 }
 
@@ -787,12 +823,16 @@ fn breakdowns(map: &BTreeMap<u16, (u64, u64, f64)>, names: &[String]) -> Vec<His
 fn breakdowns_by_key(
     map: &BTreeMap<usize, (u64, u64, f64)>,
     keys: &[String],
-    names: &HashMap<usize, String>,
+    names: &[String],
 ) -> Vec<HistoryBreakdown> {
     let mut out: Vec<HistoryBreakdown> = map
         .iter()
         .map(|(&i, &(events, tokens, cost))| HistoryBreakdown {
-            name: names.get(&i).cloned().unwrap_or_else(|| keys[i].clone()),
+            name: names
+                .get(i)
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| keys[i].clone()),
             events,
             tokens,
             cost_usd: cost,
@@ -818,21 +858,32 @@ fn finish(draft: RowDraft, off_ms: i64) -> HistoryRow {
     } = draft;
     let first = days.keys().next().copied();
     let last = days.keys().next_back().copied();
+    let active_days = days.values().filter(|&&(e, _, _)| e > 0).count() as u32;
     let daily: Vec<HistoryPoint> = match (first, last) {
-        (Some(a), Some(b)) => (a..=b)
-            .map(|d| {
+        (Some(a), Some(b)) if i64::from(b) - i64::from(a) <= MAX_DENSE_DAILY_SPAN => {
+            let mut out = Vec::with_capacity((i64::from(b) - i64::from(a) + 1) as usize);
+            for d in a..=b {
                 let (events, tokens, cost) = days.get(&d).copied().unwrap_or((0, 0, 0.0));
-                HistoryPoint {
+                out.push(HistoryPoint {
                     day: d,
                     events,
                     tokens,
                     cost_usd: cost,
-                }
+                });
+            }
+            out
+        }
+        (Some(_), Some(_)) => days
+            .into_iter()
+            .map(|(day, (events, tokens, cost_usd))| HistoryPoint {
+                day,
+                events,
+                tokens,
+                cost_usd,
             })
             .collect(),
         _ => Vec::new(),
     };
-    let active_days = daily.iter().filter(|p| p.events > 0).count() as u32;
     HistoryRow {
         key,
         name,
@@ -856,12 +907,13 @@ pub(crate) fn fold_history(
     let mut unpriced_events = 0u64;
     let mut peer_events = 0u64;
     let mut earliest: Option<i32> = None;
-    let mut keys: Vec<String> = Vec::new();
-    let mut key_index: HashMap<String, usize> = HashMap::new();
+    let mut keys: Vec<String> = Vec::with_capacity(cfg.models.len().min(256));
+    let mut key_index: HashMap<String, usize> = HashMap::with_capacity(cfg.models.len().min(256));
     let mut key_of_model: Vec<Option<usize>> = vec![None; cfg.models.len()];
-    let mut models: BTreeMap<usize, ModelAcc> = BTreeMap::new();
-    let mut apps: BTreeMap<u16, AppAcc> = BTreeMap::new();
-    let mut cross: BTreeMap<(usize, u16), HistoryMetrics> = BTreeMap::new();
+    // Dense index-addressed accumulators avoid O(log N) tree traversal per group.
+    let mut models: Vec<ModelAcc> = Vec::with_capacity(cfg.models.len().min(256));
+    let mut apps: Vec<Option<AppAcc>> = (0..cfg.apps.len()).map(|_| None).collect();
+    let mut cross: HashMap<(usize, u16), HistoryMetrics> = HashMap::new();
 
     for g in groups {
         let mi = usize::from(g.model);
@@ -869,6 +921,9 @@ pub(crate) fn fold_history(
             Some(i) => i,
             None => {
                 let i = intern_key(&cfg.models[mi], cfg, &mut keys, &mut key_index);
+                if i == models.len() {
+                    models.push(ModelAcc::default());
+                }
                 key_of_model[mi] = Some(i);
                 i
             }
@@ -892,7 +947,7 @@ pub(crate) fn fold_history(
             earliest = Some(earliest.map_or(d, |e| e.min(d)));
         }
 
-        let m = models.entry(key_ix).or_default();
+        let m = &mut models[key_ix];
         add_metrics(&mut m.acc.metrics, &g);
         let v = m.variants.entry(g.model).or_default();
         v.0 += g.events;
@@ -902,7 +957,7 @@ pub(crate) fn fold_history(
             bump_day(&mut m.acc.days, d, g.events, headline, g.cost);
         }
 
-        let a = apps.entry(g.app).or_default();
+        let a = apps[usize::from(g.app)].get_or_insert_with(AppAcc::default);
         add_metrics(&mut a.acc.metrics, &g);
         bump_key(&mut a.by_key, key_ix, g.events, headline, g.cost);
         if let Some(d) = g.day {
@@ -913,14 +968,14 @@ pub(crate) fn fold_history(
     }
 
     let mut model_rows: Vec<HistoryRow> = Vec::with_capacity(models.len());
-    let mut name_of_key: HashMap<usize, String> = HashMap::new();
+    let mut name_of_key: Vec<String> = vec![String::new(); keys.len()];
     let mut raw_models = 0usize;
     let mut blocked_flats: HashSet<&str> = HashSet::new();
     // Spellings per merge key over this view, counted whether or not the switch
     // folds them: with merging off the rows stay one-per-spelling, but the
     // "N groups can be merged" hint still has to describe what merging would do.
-    let mut key_spellings: BTreeMap<&str, usize> = BTreeMap::new();
-    for (ki, acc) in models {
+    let mut key_spellings: HashMap<Cow<'_, str>, usize> = HashMap::with_capacity(models.len());
+    for (ki, acc) in models.into_iter().enumerate() {
         let key = keys[ki].clone();
         let variants = variant_list(&acc.variants, cfg.models, cfg.merge);
         raw_models += variants.len();
@@ -931,13 +986,13 @@ pub(crate) fn fold_history(
                 {
                     blocked_flats.insert(f.as_str());
                 }
-                *key_spellings.entry(m.key_of(&v.name)).or_insert(0) += 1;
+                *key_spellings.entry(m.key_of_cow(&v.name)).or_insert(0) += 1;
             }
         }
         let name = row_name(&key, &variants);
         let reason = row_reason(&variants);
         let breakdown = breakdowns(&acc.by_app, cfg.apps);
-        name_of_key.insert(ki, name.clone());
+        name_of_key[ki].clone_from(&name);
         model_rows.push(finish(
             RowDraft {
                 key,
@@ -956,8 +1011,11 @@ pub(crate) fn fold_history(
     });
 
     let mut app_rows: Vec<HistoryRow> = Vec::with_capacity(apps.len());
-    for (ai, acc) in apps {
-        let app_name = cfg.apps[usize::from(ai)].clone();
+    for (ai, slot) in apps.into_iter().enumerate() {
+        let Some(acc) = slot else {
+            continue;
+        };
+        let app_name = cfg.apps[ai].clone();
         let variant = HistoryVariant {
             name: app_name.clone(),
             pricing: None,
@@ -986,7 +1044,7 @@ pub(crate) fn fold_history(
         .into_iter()
         .map(|((ki, ai), metrics)| HistoryCrossRow {
             model_key: keys[ki].clone(),
-            model_name: name_of_key.get(&ki).cloned().unwrap_or_default(),
+            model_name: name_of_key.get(ki).cloned().unwrap_or_default(),
             app: cfg.apps[usize::from(ai)].clone(),
             metrics,
         })
@@ -1042,7 +1100,9 @@ fn intern(table: &mut Vec<String>, index: &mut HashMap<String, u16>, name: &str)
     if let Some(&i) = index.get(name) {
         return i;
     }
-    let i = u16::try_from(table.len()).unwrap_or(u16::MAX);
+    let Ok(i) = u16::try_from(table.len()) else {
+        return u16::MAX;
+    };
     table.push(name.to_string());
     index.insert(name.to_string(), i);
     i
@@ -1064,21 +1124,30 @@ impl Store {
         devices: Option<&[String]>,
         merge_on: bool,
     ) -> Result<HistoryVm> {
-        crate::fx::apply(self);
         let map = MergeMap::build(identities);
-        let parts =
-            match cube.history_parts_with(range, apps, models, devices, Some(&map), merge_on) {
-                Some(p) => p,
-                None => self.history_sql_parts(
-                    cube,
-                    range,
-                    apps,
-                    models,
-                    devices,
-                    Some(&map),
-                    merge_on,
-                )?,
-            };
+        self.history_from_cube_with_map(cube, &map, range, apps, models, devices, merge_on)
+    }
+
+    /// [`Store::history_from_cube_for`] reusing a pre-built [`MergeMap`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn history_from_cube_with_map(
+        &self,
+        cube: &Cube,
+        map: &MergeMap,
+        range: Range,
+        apps: Option<&[String]>,
+        models: Option<&[String]>,
+        devices: Option<&[String]>,
+        merge_on: bool,
+    ) -> Result<HistoryVm> {
+        crate::fx::apply(self);
+        let parts = match cube.history_parts_with(range, apps, models, devices, Some(map), merge_on)
+        {
+            Some(p) => p,
+            None => {
+                self.history_sql_parts(cube, range, apps, models, devices, Some(map), merge_on)?
+            }
+        };
         Ok(HistoryVm {
             range,
             merge_on,
@@ -1117,87 +1186,90 @@ impl Store {
     ) -> Result<HistoryParts> {
         let off_ms = crate::cube::current_offset_ms();
         let include_local = devices.is_none_or(|d| d.iter().any(|x| x == cube.local_device()));
-        let none: &[String] = &[];
-        let (w, p) = scope_where(
-            range.start_ms(),
-            range.end_ms(),
-            if include_local { apps } else { Some(none) },
-            models,
-        );
-        let speed = speed_exprs();
-        let mut st = self.conn().prepare(&format!(
-            "SELECT (ts_start + {off_ms}) / {DAY_MS} AS d, app, {MODEL_EXPR} AS m, COUNT(*),
-                    COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
-                    COALESCE(SUM(reasoning_tokens),0), COALESCE(SUM(cache_read_tokens),0),
-                    COALESCE(SUM(cache_write_5m_tokens+cache_write_1h_tokens),0),
-                    COALESCE(SUM(credits),0), COALESCE(SUM(cost_usd),0), COALESCE(SUM(active_ms),0),
-                    COALESCE(SUM(unclassified_tokens),0), {speed}, {UNPRICED_SUM}
-             FROM usage_events {w} GROUP BY d, app, m"
-        ))?;
-        let rows = st.query_map(rusqlite::params_from_iter(p.iter()), |r| {
-            let n = |i: usize| -> rusqlite::Result<u64> {
-                Ok(u64::try_from(r.get::<_, i64>(i)?).unwrap_or(0))
-            };
-            Ok((
-                r.get::<_, Option<i64>>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                [
-                    n(3)?,
-                    n(4)?,
-                    n(5)?,
-                    n(6)?,
-                    n(7)?,
-                    n(8)?,
-                    n(11)?,
-                    n(12)?,
-                    n(13)?,
-                    n(14)?,
-                    n(15)?,
-                    n(16)?,
-                    n(17)?,
-                    n(18)?,
-                    n(19)?,
-                    n(20)?,
-                    n(21)?,
-                ],
-                r.get::<_, f64>(9)?,
-                r.get::<_, f64>(10)?,
-            ))
-        })?;
-
         let mut app_table: Vec<String> = Vec::new();
         let mut model_table: Vec<String> = Vec::new();
         let mut app_index: HashMap<String, u16> = HashMap::new();
         let mut model_index: HashMap<String, u16> = HashMap::new();
         let mut groups: Vec<HistGroup> = Vec::new();
-        for row in rows {
-            let (day, app, model, c, credits, cost) = row?;
-            groups.push(HistGroup {
-                day: day.map(|d| d as i32),
-                app: intern(&mut app_table, &mut app_index, &app),
-                model: intern(&mut model_table, &mut model_index, &model),
-                device: 0,
-                events: c[0],
-                input: c[1],
-                output: c[2],
-                reasoning: c[3],
-                cache_read: c[4],
-                cache_write: c[5],
-                unclassified: c[7],
-                credits,
-                cost,
-                active_ms: c[6],
-                speed_in: c[8],
-                speed_out: c[9],
-                speed_ms: c[10],
-                speed_est_ms: c[11],
-                prefill_in: c[12],
-                ttft_ms: c[13],
-                decode_out: c[14],
-                decode_ms: c[15],
-                unpriced: c[16],
-            });
+
+        if include_local {
+            let (w, p) = scope_where(range.start_ms(), range.end_ms(), apps, models);
+            let speed = speed_exprs();
+            // Floor division matches Rust `div_euclid` for negative timestamps.
+            let day_expr = format!(
+                "CASE WHEN ts_start IS NULL THEN NULL \
+                 WHEN ts_start + {off_ms} >= 0 THEN (ts_start + {off_ms}) / {DAY_MS} \
+                 ELSE ((ts_start + {off_ms}) - ({DAY_MS} - 1)) / {DAY_MS} END"
+            );
+            let mut st = self.conn().prepare(&format!(
+                "SELECT {day_expr} AS d, app, {MODEL_EXPR} AS m, COUNT(*),
+                        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+                        COALESCE(SUM(reasoning_tokens),0), COALESCE(SUM(cache_read_tokens),0),
+                        COALESCE(SUM(cache_write_5m_tokens+cache_write_1h_tokens),0),
+                        COALESCE(SUM(credits),0), COALESCE(SUM(cost_usd),0), COALESCE(SUM(active_ms),0),
+                        COALESCE(SUM(unclassified_tokens),0), {speed}, {UNPRICED_SUM}
+                 FROM usage_events {w} GROUP BY d, app, m"
+            ))?;
+            let rows = st.query_map(rusqlite::params_from_iter(p.iter()), |r| {
+                let n = |i: usize| -> rusqlite::Result<u64> {
+                    Ok(u64::try_from(r.get::<_, i64>(i)?).unwrap_or(0))
+                };
+                Ok((
+                    r.get::<_, Option<i64>>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    [
+                        n(3)?,
+                        n(4)?,
+                        n(5)?,
+                        n(6)?,
+                        n(7)?,
+                        n(8)?,
+                        n(11)?,
+                        n(12)?,
+                        n(13)?,
+                        n(14)?,
+                        n(15)?,
+                        n(16)?,
+                        n(17)?,
+                        n(18)?,
+                        n(19)?,
+                        n(20)?,
+                        n(21)?,
+                    ],
+                    r.get::<_, f64>(9)?,
+                    r.get::<_, f64>(10)?,
+                ))
+            })?;
+
+            for row in rows {
+                let (day, app, model, c, credits, cost) = row?;
+                groups.push(HistGroup {
+                    day: day.map(|d| d as i32),
+                    app: intern(&mut app_table, &mut app_index, &app),
+                    model: intern(&mut model_table, &mut model_index, &model),
+                    device: 0,
+                    events: c[0],
+                    input: c[1],
+                    output: c[2],
+                    reasoning: c[3],
+                    cache_read: c[4],
+                    cache_write: c[5],
+                    unclassified: c[7],
+                    credits,
+                    cost,
+                    active_ms: c[6],
+                    speed_in: c[8],
+                    speed_out: c[9],
+                    speed_ms: c[10],
+                    speed_est_ms: c[11],
+                    prefill_in: c[12],
+                    ttft_ms: c[13],
+                    decode_out: c[14],
+                    decode_ms: c[15],
+                    unpriced: c[16],
+                });
+            }
         }
         for mut g in cube.peer_history_groups(range, apps, models, devices, off_ms) {
             let app = cube.app_table()[usize::from(g.app)].clone();
@@ -2197,8 +2269,225 @@ mod tests {
         blocked_counts_buckets_on_the_whole_ledger_topology();
     }
 
+    fn prebuilt_merge_map_and_cow_match_rebuild() {
+        let store = merge_ledger();
+        let cube = Cube::build(&store).unwrap();
+        let ids = store.model_identities().unwrap();
+        let map = MergeMap::build(&ids);
+        // Known spelling borrows straight from the map; unknown builds owned R: without leaking.
+        assert!(matches!(
+            map.key_of_cow("glm-5.3"),
+            Cow::Borrowed("P:glm-5.3")
+        ));
+        assert!(matches!(
+            map.key_of_cow("peer-only-model-xyz"),
+            Cow::Owned(ref s) if s == "R:peer-only-model-xyz"
+        ));
+        for merge_on in [false, true] {
+            let mut via_ids = store
+                .history_from_cube_for(&cube, &ids, Range::All, None, None, None, merge_on)
+                .unwrap();
+            let mut via_map = store
+                .history_from_cube_with_map(&cube, &map, Range::All, None, None, None, merge_on)
+                .unwrap();
+            assert_totals(&via_ids.span, &via_map.span, "with_map span");
+            assert_eq!(via_ids.merge, via_map.merge);
+            assert_eq!(via_ids.models.len(), via_map.models.len());
+            assert_eq!(via_ids.apps.len(), via_map.apps.len());
+            assert_eq!(via_ids.cross.len(), via_map.cross.len());
+            // Re-fold in place with cached map.
+            assert!(via_ids.apply_cube_for(&cube, &ids, Range::Week, None, None, None, !merge_on));
+            assert!(via_map.apply_cube_with_map(
+                &cube,
+                &map,
+                Range::Week,
+                None,
+                None,
+                None,
+                !merge_on
+            ));
+            assert_totals(&via_ids.span, &via_map.span, "apply_cube_with_map");
+            assert_eq!(via_ids.merge, via_map.merge);
+            assert_eq!(via_ids.models.len(), via_map.models.len());
+        }
+    }
+
+    fn identities_cover_days_detects_new_spellings_and_pricings() {
+        let store = Store::open_memory().unwrap();
+        let off = crate::cube::current_offset_ms();
+        let today_ms = day_start_ms(0);
+        let today_day = i64::from(day_index(off, today_ms));
+        let yday_day = today_day - 1;
+        put(&store, 1, "claude", "glm-5.3", Some("glm-5.3"), 0, 100, 0.5);
+        put(&store, 2, "codex", "draft-x", None, 1, 50, 0.0);
+
+        let ids = store.model_identities().unwrap();
+        let empty = BTreeSet::new();
+        assert!(store.identities_cover_days(&ids, &empty, off).unwrap());
+
+        let dirty = BTreeSet::from([today_day, yday_day]);
+        assert!(
+            store.identities_cover_days(&ids, &dirty, off).unwrap(),
+            "known (name, pricing) pairs must be covered"
+        );
+
+        // Same model + same pricing added on today → still covered!
+        put(&store, 3, "claude", "glm-5.3", Some("glm-5.3"), 0, 200, 1.0);
+        assert!(store.identities_cover_days(&ids, &dirty, off).unwrap());
+
+        // New spelling on today → NOT covered.
+        put(&store, 4, "codex", "GLM-5.3", Some("glm-5.3"), 0, 10, 0.1);
+        assert!(!store.identities_cover_days(&ids, &dirty, off).unwrap());
+
+        // Refresh identities → covered again.
+        let ids2 = store.model_identities().unwrap();
+        assert!(store.identities_cover_days(&ids2, &dirty, off).unwrap());
+
+        // Previously unpriced spelling gains a pricing key on yesterday → NOT covered.
+        put(
+            &store,
+            5,
+            "codex",
+            "draft-x",
+            Some("draft-x-v1"),
+            1,
+            20,
+            0.2,
+        );
+        assert!(!store.identities_cover_days(&ids2, &dirty, off).unwrap());
+    }
+
+    fn extreme_timestamp_span_does_not_oom_and_preserves_sums() {
+        let store = Store::open_memory().unwrap();
+        // One corrupted epoch-seconds-as-ms event (lands in Jan 1970) + one today (>20,000 days apart).
+        put_at(
+            &store,
+            1,
+            "claude",
+            "corrupt-span",
+            Some("corrupt-span"),
+            1_735_000_000, // 1970-01-21
+            100,
+            1.25,
+        );
+        put_at(
+            &store,
+            2,
+            "claude",
+            "corrupt-span",
+            Some("corrupt-span"),
+            day_start_ms(0) + 3_600_000,
+            200,
+            2.75,
+        );
+        let vm = vm_for(&store, Range::All, true);
+        let row = row_of(&vm, "corrupt-span");
+        assert_eq!(row.active_days, 2);
+        assert_eq!(
+            row.daily.len(),
+            2,
+            "span exceeds MAX_DENSE_DAILY_SPAN so daily stays sparse instead of allocating >20k zeros"
+        );
+        assert_eq!(
+            row.daily.iter().map(|p| p.tokens).sum::<u64>(),
+            row.metrics.headline_tokens()
+        );
+        assert!(close(
+            row.daily.iter().map(|p| p.cost_usd).sum::<f64>(),
+            row.metrics.cost_usd
+        ));
+    }
+
+    fn nan_cost_and_peer_only_sql_fallback_stay_stable() {
+        // NaN cost inside fold_history must never panic sorting.
+        let cfg = FoldCfg {
+            apps: &["claude".to_string()],
+            models: &["a".to_string(), "b".to_string()],
+            merge: None,
+            apply_merge: false,
+            off_ms: 0,
+            lo: None,
+            hi: None,
+            today: 20_000,
+            local_only: false,
+        };
+        let mk = |model: u16, cost: f64| HistGroup {
+            day: Some(20_000),
+            app: 0,
+            model,
+            device: 0,
+            events: 1,
+            input: 10,
+            output: 10,
+            reasoning: 0,
+            cache_read: 0,
+            cache_write: 0,
+            unclassified: 0,
+            credits: 0.0,
+            cost,
+            active_ms: 0,
+            speed_in: 0,
+            speed_out: 0,
+            speed_ms: 0,
+            speed_est_ms: 0,
+            prefill_in: 0,
+            ttft_ms: 0,
+            decode_out: 0,
+            decode_ms: 0,
+            unpriced: 0,
+        };
+        let parts = fold_history([mk(0, f64::NAN), mk(1, 2.0)].into_iter(), &cfg);
+        assert_eq!(parts.models.len(), 2);
+
+        // Peer-only device filter in SQL fallback skips local SQL and still folds peer hours.
+        const HOUR_MS: i64 = 3_600_000;
+        let store = Store::open_memory().unwrap();
+        let start = day_start_ms(0);
+        put_at(
+            &store,
+            1,
+            "claude",
+            "local-m",
+            Some("local-m"),
+            start + 1_800_000,
+            10,
+            0.2,
+        );
+        let hour = (start + HOUR_MS).div_euclid(HOUR_MS);
+        add_peer(
+            &store,
+            "peer-only-dev",
+            hour,
+            "codex",
+            "peer-m",
+            4,
+            400,
+            1.5,
+        );
+        let cube = Cube::build(&store).unwrap();
+        let ids = store.model_identities().unwrap();
+        // Sub-day custom window forces SQL fallback.
+        let sub_day = Range::custom(start + 1_000, start + 3 * HOUR_MS);
+        let devs = vec!["peer-only-dev".to_string()];
+        let vm = store
+            .history_from_cube_for(&cube, &ids, sub_day, None, None, Some(&devs), true)
+            .unwrap();
+        assert_eq!(vm.span.events, 4);
+        assert_eq!(vm.peer_events, 4);
+        assert_eq!(vm.models.len(), 1);
+        assert_eq!(vm.models[0].name, "peer-m");
+    }
+
     #[test]
     fn history_sql_fallback_answers_in_the_current_frame() {
         sql_fallback_answers_in_the_current_frame();
+    }
+
+    #[test]
+    fn history_cached_map_incremental_identities_and_hardening() {
+        prebuilt_merge_map_and_cow_match_rebuild();
+        identities_cover_days_detects_new_spellings_and_pricings();
+        extreme_timestamp_span_does_not_oom_and_preserves_sums();
+        nan_cost_and_peer_only_sql_fallback_stay_stable();
     }
 }

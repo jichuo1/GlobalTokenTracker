@@ -1,18 +1,21 @@
 //! 历史页 — 逐模型 / 逐来源 / 模型×来源 的完整历史统计。
 //!
-//! 总览只画 TOP N 占比，小占比模型在这里一行不漏；「智能归并」把同一模型的不同
-//! 渠道写法（`4.1Flash` / `4.1flash`）折成一行，每种原始写法留在详情卡的变体表
-//! 里。所有颜色 / 字号 / 间距走 `Theme`；表格沿用明细页的虚拟化与列方案（窄窗丢
-//! 列），但行构建器要发消息，所以这里自带一个能捕获闭包的 `ItemsRepeater` 变体
-//! （`pages::virtual_rows` 的 `row` 是函数指针，捕获不了回调）。
+//! 总览只画 TOP N 占比，小占比模型在这里一张不漏；「智能归并」把同一模型的不同
+//! 渠道写法（`4.1Flash` / `4.1flash`）折成一副牌堆，点击展开查看各种原始写法，
+//! 选中任一卡片在下方详情卡展开完整吞吐、写法变体、构成分布与每日趋势。
+//! 所有颜色 / 字号 / 间距走 `Theme`；网格与详情动画走 GPU 合成器与隐式过渡，
+//! 系统关闭「动画效果」时全部自动降级为瞬切。
 
 use super::*;
+use crate::gpu_slide::LayerHost;
 use globaltokentracker_core::history::{
     HistoryBreakdown, HistoryCrossRow, HistoryMetrics, HistoryRow, HistoryVariant, HistoryVm,
     MergeReason, MergeStats,
 };
+use globaltokentracker_core::viewmodel::TrendBucket;
+use std::time::Duration;
 
-/// Which dimension the table lists.
+/// Which dimension the deck lists.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HistoryDim {
     Models,
@@ -41,8 +44,8 @@ pub enum HistorySortKey {
     Name,
 }
 
-/// Column + direction. Clicking the active column flips it; a new column
-/// starts descending — except the name, which reads better A→Z.
+/// Sort key + direction. Picking the active key flips it; a new key starts
+/// descending — except the name, which reads better A→Z.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct HistorySort {
     pub key: HistorySortKey,
@@ -59,7 +62,7 @@ impl Default for HistorySort {
 }
 
 impl HistorySort {
-    /// The sort a header click on `key` produces.
+    /// The sort a click on `key` produces.
     #[must_use]
     pub fn toggle(self, key: HistorySortKey) -> Self {
         if self.key == key {
@@ -89,9 +92,11 @@ pub struct HistoryArgs<'a> {
     /// Selected row key; may be stale, so the page degrades to "nothing
     /// selected" when it no longer resolves.
     pub selected: Option<&'a str>,
-    /// Measured table row width in DIPs (0 = the ruler has not reported yet).
+    /// Currently hovered card key (for tactile GPU hover lift).
+    pub hovered: Option<&'a str>,
+    /// Measured card-deck content width in DIPs (0 = ruler not reported yet).
     pub width: f64,
-    /// 1-DIP full-width ruler of the table card.
+    /// 1-DIP full-width ruler mounted outside any inner scroll container.
     pub ruler: &'a ElementRef<SwapChainPanel>,
     /// Daily-trend canvas handle of the detail card.
     pub trend: &'a w::TrendHandle,
@@ -101,20 +106,34 @@ pub struct HistoryArgs<'a> {
     pub page: usize,
     /// Row key whose spelling stack is fanned open.
     pub expanded: Option<&'a str>,
+    /// Memoized filtered & sorted cards plus selected row's trend buckets.
+    pub cache: &'a HistoryCache,
+    /// Persistent compositor host around the card deck for page/dim spring glides.
+    pub deck_host: &'a LayerHost,
+    /// Persistent compositor host around the detail card for selection reveals.
+    pub detail_host: &'a LayerHost,
+    /// `(generation, dir)` — `dir = +1` next page, `-1` prev page, `0` settle.
+    pub deck_motion: (u64, i8),
+    /// Incremented whenever the detail card switches to a different row.
+    pub detail_motion: u64,
 }
 
 // ------------------------------------------------------------------ rows
 
-/// One card, flattened out of the core view model — nothing here borrows from
-/// `HistoryVm`, so a page of cards can own its own copy.
+/// One card, flattened out of the core view model. Precomputed lower-case name
+/// and direct `vm_index` keep sorting, searching, hover and deck fan lookups
+/// allocation-free during interactive frames.
 #[derive(Clone, Debug)]
 struct Row {
     key: String,
     name: String,
-    /// Second name column (cross rows carry the source here).
+    name_lower: String,
+    /// Second name line (cross rows carry the source here).
     sub: Option<String>,
     /// Every raw spelling this row folds in — searched next to `name`.
     aliases: Vec<String>,
+    /// Direct index into `vm.models` / `vm.apps` / `vm.cross` (O(1) lookup).
+    vm_index: usize,
     variants: usize,
     unpriced: u64,
     events: u64,
@@ -138,6 +157,86 @@ impl Row {
     }
 }
 
+/// Memoized display rows and trend buckets for the History page. Rebuilt only
+/// when the snapshot, dimension, sort or query changes — pointer hovers, trend
+/// scrubs, card clicks, deck toggles and page turns reuse this directly.
+#[derive(Clone, Debug, Default)]
+pub struct HistoryCache {
+    total: usize,
+    rows: Vec<Row>,
+    trend_key: Option<(HistoryDim, String)>,
+    trend_buckets: Vec<TrendBucket>,
+}
+
+impl HistoryCache {
+    /// Rebuild filtered and sorted cards from `vm`. Invalidates cached trend
+    /// buckets so [`Self::sync_trend`] refreshes them for the new snapshot.
+    pub fn rebuild(&mut self, vm: &HistoryVm, dim: HistoryDim, sort: HistorySort, query: &str) {
+        self.total = match dim {
+            HistoryDim::Models => vm.models.len(),
+            HistoryDim::Apps => vm.apps.len(),
+            HistoryDim::Cross => vm.cross.len(),
+        };
+        let mut shown = filter_rows(rows_of(dim, vm), query);
+        sort_rows(&mut shown, dim, sort);
+        self.rows = shown;
+        self.trend_key = None;
+        self.trend_buckets.clear();
+    }
+
+    /// Re-sort existing filtered cards without re-scanning `vm` (used when only
+    /// sort key/direction changes).
+    pub fn resort(&mut self, dim: HistoryDim, sort: HistorySort) {
+        sort_rows(&mut self.rows, dim, sort);
+    }
+
+    /// Keep cached daily trend buckets aligned with `(dim, selected)` — a no-op
+    /// on hover/page/deck frames so scrubbing the trend chart allocates nothing.
+    pub fn sync_trend(&mut self, vm: &HistoryVm, dim: HistoryDim, selected: Option<&str>) {
+        let want = selected.map(|k| (dim, k.to_string()));
+        if self.trend_key == want {
+            return;
+        }
+        self.trend_key = want;
+        self.trend_buckets = match (dim, selected) {
+            (HistoryDim::Models, Some(key)) => vm
+                .models
+                .iter()
+                .find(|r| r.key == key)
+                .map(|r| vm.trend_buckets(r))
+                .unwrap_or_default(),
+            (HistoryDim::Apps, Some(key)) => vm
+                .apps
+                .iter()
+                .find(|r| r.key == key)
+                .map(|r| vm.trend_buckets(r))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+    }
+
+    pub fn clear(&mut self) {
+        self.total = 0;
+        self.rows.clear();
+        self.trend_key = None;
+        self.trend_buckets.clear();
+    }
+
+    /// 0-based page containing `key` under `per_page` cards per page.
+    pub fn page_of(&self, key: &str, per_page: usize) -> Option<usize> {
+        let per = per_page.max(1);
+        self.rows.iter().position(|r| r.key == key).map(|i| i / per)
+    }
+
+    pub fn total(&self) -> usize {
+        self.total
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+}
+
 fn pct(v: f64, total: f64) -> f64 {
     if total > 0.0 {
         (v / total * 100.0).clamp(0.0, 100.0)
@@ -146,23 +245,27 @@ fn pct(v: f64, total: f64) -> f64 {
     }
 }
 
-fn row_from(r: &HistoryRow, is_app: bool) -> Row {
+fn row_from(vm_index: usize, r: &HistoryRow, is_app: bool) -> Row {
     let m = &r.metrics;
     let mut aliases: Vec<String> = r.variants.iter().map(|v| v.name.clone()).collect();
     if is_app {
-        // The raw adapter id is searchable even though the cell shows the
+        // The raw adapter id is searchable even though the card shows the
         // display name.
         aliases.push(r.name.clone());
     }
+    let name = if is_app {
+        app_display(&r.name).to_string()
+    } else {
+        r.name.clone()
+    };
+    let name_lower = name.to_lowercase();
     Row {
         key: r.key.clone(),
-        name: if is_app {
-            app_display(&r.name).to_string()
-        } else {
-            r.name.clone()
-        },
+        name,
+        name_lower,
         sub: None,
         aliases,
+        vm_index,
         variants: r.variants.len(),
         unpriced: m.unpriced_events,
         events: m.events,
@@ -189,13 +292,17 @@ fn cross_key(r: &HistoryCrossRow) -> String {
     format!("{}\u{1f}{}", r.model_key, r.app)
 }
 
-fn cross_row(r: &HistoryCrossRow) -> Row {
+fn cross_row(vm_index: usize, r: &HistoryCrossRow) -> Row {
     let m = &r.metrics;
+    let name = r.model_name.clone();
+    let name_lower = name.to_lowercase();
     Row {
         key: cross_key(r),
-        name: r.model_name.clone(),
+        name,
+        name_lower,
         sub: Some(app_display(&r.app).to_string()),
         aliases: vec![r.app.clone()],
+        vm_index,
         variants: 1,
         unpriced: m.unpriced_events,
         events: m.events,
@@ -212,9 +319,24 @@ fn cross_row(r: &HistoryCrossRow) -> Row {
 /// Every row of the dimension, with its share of the dimension totals filled in.
 fn rows_of(dim: HistoryDim, vm: &HistoryVm) -> Vec<Row> {
     let mut rows: Vec<Row> = match dim {
-        HistoryDim::Models => vm.models.iter().map(|r| row_from(r, false)).collect(),
-        HistoryDim::Apps => vm.apps.iter().map(|r| row_from(r, true)).collect(),
-        HistoryDim::Cross => vm.cross.iter().map(cross_row).collect(),
+        HistoryDim::Models => vm
+            .models
+            .iter()
+            .enumerate()
+            .map(|(i, r)| row_from(i, r, false))
+            .collect(),
+        HistoryDim::Apps => vm
+            .apps
+            .iter()
+            .enumerate()
+            .map(|(i, r)| row_from(i, r, true))
+            .collect(),
+        HistoryDim::Cross => vm
+            .cross
+            .iter()
+            .enumerate()
+            .map(|(i, r)| cross_row(i, r))
+            .collect(),
     };
     let cost: f64 = rows.iter().map(|r| r.cost_usd).sum();
     let tokens: f64 = rows.iter().map(|r| r.tokens as f64).sum();
@@ -238,9 +360,8 @@ fn effective_key(dim: HistoryDim, key: HistorySortKey) -> HistorySortKey {
 }
 
 fn name_cmp(a: &Row, b: &Row) -> std::cmp::Ordering {
-    a.name
-        .to_lowercase()
-        .cmp(&b.name.to_lowercase())
+    a.name_lower
+        .cmp(&b.name_lower)
         .then_with(|| a.name.cmp(&b.name))
 }
 
@@ -262,9 +383,22 @@ fn sort_rows(rows: &mut [Row], dim: HistoryDim, sort: HistorySort) {
     });
 }
 
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        return h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
 fn hits(r: &Row, needle: &str) -> bool {
-    let hit = |s: &str| s.to_lowercase().contains(needle);
-    hit(&r.name) || r.sub.as_deref().is_some_and(hit) || r.aliases.iter().any(|a| hit(a))
+    r.name_lower.contains(needle)
+        || r.sub.as_deref().is_some_and(|s| contains_ci(s, needle))
+        || r.aliases.iter().any(|a| contains_ci(a, needle))
 }
 
 /// Case-insensitive substring match over model names, source names and every
@@ -294,6 +428,14 @@ fn cost_text(r: &Row) -> String {
         "—".into()
     } else {
         fmt::usd(r.cost_usd)
+    }
+}
+
+fn metrics_cost_text(m: &HistoryMetrics) -> String {
+    if m.cost_usd <= 0.0 && m.unpriced_events > 0 {
+        "—".into()
+    } else {
+        fmt::usd(m.cost_usd)
     }
 }
 
@@ -351,31 +493,35 @@ fn blocked_note(m: &MergeStats, on: bool) -> Option<String> {
 
 // ------------------------------------------------------------- card deck
 
-/// Uniform card footprint — a fixed size is what makes the grid read as a deck
-/// and lets the page turn whole rows.
-const CARD_W: f64 = 216.0;
-const CARD_H: f64 = 288.0;
-/// Rows of cards per page. A card grid cannot virtualize in this stack (there
-/// is no grid layout for `ItemsRepeater`), so paging bounds what one frame
-/// rebuilds.
-const CARD_ROWS: usize = 3;
+/// Base playing-card footprint at default 12pt font scale. Scales smoothly with
+/// `font_scale(theme)` so larger accessibility font sizes never clip.
+const CARD_W: f64 = 224.0;
+const CARD_H: f64 = 268.0;
+/// Whole rows of cards per page. Two rows (~615 DIP total) sit cleanly in the
+/// natural page scroll without needing a nested `ScrollViewer` (which trapped
+/// mouse-wheel scrolling and caused scrollbar-width oscillation loops).
+const CARD_ROWS: usize = 2;
 /// Back cards a merged row draws behind its front card, and their step.
 const DECK_LAYERS: usize = 2;
 const DECK_STEP: f64 = 6.0;
-/// The stacked and fanned faces cross-fade in place: both stay mounted in the
-/// same fixed cell and only their opacity / scale change, so opening a deck
-/// never re-lays out the grid (no position jump) and both directions animate.
-const DECK_FADE_MS: u64 = 220;
-/// The face that is leaving shrinks to this scale while it fades — enough to
-/// read as "the stack opening", not enough to move anything.
-const DECK_FACE_SCALE: f64 = 0.94;
+/// Tactile implicit GPU transition timings (ms).
+const HOVER_MS: u64 = 180;
+const DECK_FRONT_MS: u64 = 200;
+const DECK_FAN_MS: u64 = 250;
+const DECK_BACK1_MS: u64 = 240;
+const DECK_BACK2_MS: u64 = 300;
+/// Scale of the receding / entering card face during deck unfurl & fold.
+const DECK_FACE_SCALE: f64 = 0.95;
 /// Spellings the fanned face shows before it points at the detail card.
 const FAN_MAX: usize = 4;
-/// The deck scrolls inside this viewport, so the detail card below it stays on
-/// screen no matter how many rows a page holds.
-const CARD_VIEWPORT: f64 = 620.0;
-/// Inner margin of every card face.
+/// Inner margin of every card face at resting 1px border (adjusted inversely
+/// when border thickens on hover/select so text never shifts by a pixel).
 const CARD_PAD: f64 = 12.0;
+
+/// GPU spring timings for deck page/dim transitions and detail card reveals.
+const PAGE_GLIDE_MS: u64 = 280;
+const SETTLE_GLIDE_MS: u64 = 240;
+const DETAIL_REVEAL_MS: u64 = 260;
 
 impl HistorySortKey {
     const ALL: [Self; 5] = [
@@ -398,26 +544,54 @@ impl HistorySortKey {
     }
 }
 
-/// Cards across at `width` DIPs of content. A merged row's cell is a card plus
-/// the back-card step, so the column has to fit that — otherwise the deck's
-/// right edge gets clipped by the grid.
+/// Effective card dimensions scaled gently with user font size.
+fn card_dims(theme: &Theme) -> (f64, f64) {
+    let k = font_scale(theme).clamp(1.0, 1.35);
+    ((CARD_W * k).round(), (CARD_H * k).round())
+}
+
+/// Cards across at `width` DIPs of content (default font scale). A merged row's
+/// cell is a card plus the back-card step, so the column has to fit that —
+/// otherwise the deck's right edge gets clipped by the grid.
 fn card_cols(gap: f64, width: f64) -> usize {
     let cell = CARD_W + DECK_STEP * DECK_LAYERS as f64;
     fit_cols(width, cell, gap, 5)
 }
 
+/// Cards across at `width` DIPs accounting for the active `Theme` font scale.
+pub fn card_cols_for(theme: &Theme, gap: f64, width: f64) -> usize {
+    let (cw, _) = card_dims(theme);
+    let cell = cw + DECK_STEP * DECK_LAYERS as f64;
+    fit_cols(width, cell, gap, 5)
+}
+
 /// Cards per page — whole rows, so a page never ends mid-row.
+#[cfg_attr(not(test), allow(dead_code))]
 fn page_size(gap: f64, width: f64) -> usize {
     card_cols(gap, width).max(1) * CARD_ROWS
 }
 
-/// A two-column grid from two already-built views. `keyed_children` also keeps
-/// the element type unambiguous — `TextBlock` converts to both `View` and
-/// `Element`, so a bare `.into()` inside a children array cannot infer.
+/// Cards per page under the active `Theme`.
+pub fn page_size_for(theme: &Theme, gap: f64, width: f64) -> usize {
+    card_cols_for(theme, gap, width).max(1) * CARD_ROWS
+}
+
+/// A two-column grid with explicit column spacing so truncated text never
+/// touches the right-hand value or button.
 fn two_col(left: View, right: View) -> View {
     Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
+        .column_spacing(8.0)
         .keyed_children(keyed(vec![left, right]))
+        .into()
+}
+
+/// Subtle hairline divider inside a card or detail section.
+fn hairline(theme: &Theme) -> View {
+    Border::new()
+        .height(1.0)
+        .background(theme.divider)
+        .opacity(0.6)
         .into()
 }
 
@@ -428,6 +602,7 @@ fn card_line(theme: &Theme, label: String, value: String) -> View {
         .font_size(theme.label_size)
         .foreground(theme.subtle)
         .vertical_alignment(VerticalAlignment::Center)
+        .text_trimming(TextTrimming::CharacterEllipsis)
         .into();
     let right: View = Border::new()
         .grid_column(1)
@@ -437,38 +612,153 @@ fn card_line(theme: &Theme, label: String, value: String) -> View {
     two_col(left, right)
 }
 
-/// Card corner: a big figure over a small caption — cost on the left, share on
-/// the right, the rank and suit of a playing card.
-fn card_corner(theme: &Theme, figure: String, caption: String, brush: Brush, size: f64) -> View {
-    vstack(
-        0.0,
-        vec![
-            TextBlock::new()
-                .text(figure)
-                .font_size(size)
-                .font_weight(FontWeight::SEMI_BOLD)
-                .foreground(brush)
-                .into(),
-            TextBlock::new()
-                .text(caption)
-                .font_size(theme.label_size)
-                .foreground(theme.subtle)
-                .into(),
-        ],
+/// Card corner: a bold figure over a caption — cost on the left (left-aligned),
+/// share on the right (right-aligned), both anchored at their bottom baseline.
+fn card_corner(
+    theme: &Theme,
+    figure: String,
+    caption: String,
+    brush: Brush,
+    size: f64,
+    right: bool,
+    tip: Option<String>,
+) -> View {
+    let align = if right {
+        HorizontalAlignment::Right
+    } else {
+        HorizontalAlignment::Left
+    };
+    let fig = TextBlock::new()
+        .text(figure)
+        .font_size(size)
+        .font_weight(FontWeight::SEMI_BOLD)
+        .foreground(brush)
+        .horizontal_alignment(align)
+        .text_trimming(TextTrimming::CharacterEllipsis);
+    let fig_view: View = match tip {
+        Some(t) => fig.tooltip(t),
+        None => fig.into(),
+    };
+    let cap: View = TextBlock::new()
+        .text(caption)
+        .font_size(theme.label_size)
+        .foreground(theme.subtle)
+        .horizontal_alignment(align)
+        .into();
+    Grid::new()
+        .rows([GridLength::Auto, GridLength::Auto])
+        .row_spacing(1.0)
+        .vertical_alignment(VerticalAlignment::Bottom)
+        .keyed_children([
+            KeyedView::new("fig", cell_rc(0, 0, fig_view)),
+            KeyedView::new("cap", cell_rc(0, 1, cap)),
+        ])
+        .into()
+}
+
+/// Composite a translucent `ColorF` over an opaque base `ColorF`.
+fn blend_over(top: windows_canvas::ColorF, base: windows_canvas::ColorF) -> windows_canvas::ColorF {
+    let a = top.a.clamp(0.0, 1.0);
+    windows_canvas::ColorF::rgb(
+        top.r * a + base.r * (1.0 - a),
+        top.g * a + base.g * (1.0 - a),
+        top.b * a + base.b * (1.0 - a),
     )
 }
 
-/// The card face: corners, name + badges, four metric lines, share bar — every
-/// block on the same inner margin.
+/// Opaque playing-card fill matching `theme.card_bg` composited over the page
+/// surface. Because WinUI's `CardBackground` theme brush is translucent (~5%
+/// alpha in dark mode), stacked deck cards painted with it let back-card edges
+/// X-ray right through the front card's text. Compositing to an opaque brush
+/// keeps each card solid so back cards peek cleanly only along their exposed
+/// right/bottom edges.
+fn opaque_card_brush(theme: &Theme, layers: u8) -> Brush {
+    let mut c = theme.page_cf;
+    for _ in 0..layers {
+        c = blend_over(theme.card_cf, c);
+    }
+    Brush::Solid(Color::rgb(
+        (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+    ))
+}
+
+/// Border brush, border thickness, and compensating inner padding so switching
+/// between default / hovered / selected keeps inner text at the exact same pixel.
+fn card_chrome(theme: &Theme, selected: bool, hovered: bool) -> (Brush, Thickness, Thickness) {
+    let base_border = theme.card_border_thickness().left.max(1.0);
+    let target = if selected {
+        2.0
+    } else if hovered {
+        1.5
+    } else {
+        base_border
+    };
+    let brush = if selected {
+        theme.accent
+    } else if hovered {
+        theme.accent_soft
+    } else {
+        theme.card_border
+    };
+    let pad = (CARD_PAD - (target - base_border)).max(8.0);
+    (brush, Thickness::uniform(target), Thickness::uniform(pad))
+}
+
+/// The card face: 4-row `Grid` (`[Auto, STAR, Auto, Auto]`) so the top corners,
+/// four metric lines and bottom share bar land on the exact same vertical
+/// baseline across every card in a row regardless of badge count or subtitles.
 fn card_face(theme: &Theme, r: &Row, sort: HistorySort, selected: bool, tips: bool) -> View {
     let share = r.share(sort.key);
-    // Only the face that is showing answers a hover — the other one is mounted
-    // but invisible and would otherwise own the tooltip.
+    let cost_s = cost_text(r);
+    let corners: View = Grid::new()
+        .columns([GridLength::STAR, GridLength::Auto])
+        .column_spacing(8.0)
+        .keyed_children([
+            KeyedView::new(
+                "cost",
+                Border::new()
+                    .grid_column(0)
+                    .vertical_alignment(VerticalAlignment::Bottom)
+                    .content(card_corner(
+                        theme,
+                        cost_s.clone(),
+                        t!("费用").to_string(),
+                        theme.text,
+                        theme.title_size,
+                        false,
+                        tips.then_some(cost_s),
+                    )),
+            ),
+            KeyedView::new(
+                "share",
+                Border::new()
+                    .grid_column(1)
+                    .horizontal_alignment(HorizontalAlignment::Right)
+                    .vertical_alignment(VerticalAlignment::Bottom)
+                    .content(card_corner(
+                        theme,
+                        format!("{}%", fmt::trim_f(share, 1)),
+                        t!("占比").to_string(),
+                        theme.accent,
+                        theme.h2_size,
+                        true,
+                        None,
+                    )),
+            ),
+        ])
+        .into();
+
+    // Flexible identity zone: wraps long model ids up to 2 crisp lines and
+    // stacks badges cleanly so neither Chinese nor English pills ever clip.
     let name = TextBlock::new()
         .text(r.name.clone())
         .font_size(theme.body_size)
         .font_weight(FontWeight::SEMI_BOLD)
         .foreground(if selected { theme.accent } else { theme.text })
+        .text_wrapping(TextWrapping::Wrap)
+        .max_lines(2)
         .text_trimming(TextTrimming::CharacterEllipsis);
     let mut head: Vec<View> = vec![if tips {
         name.tooltip(r.name.clone())
@@ -489,52 +779,32 @@ fn card_face(theme: &Theme, r: &Row, sort: HistorySort, selected: bool, tips: bo
     }
     let mut badges: Vec<View> = Vec::new();
     if let Some(b) = variant_badge(r.variants) {
-        badges.push(w::badge(theme, b, w::BadgeTone::Accent));
-    }
-    if let Some(b) = unpriced_badge(r.unpriced) {
-        badges.push(w::badge(theme, b, w::BadgeTone::Warn));
-    }
-    if !badges.is_empty() {
-        head.push(
-            StackPanel::new()
-                .orientation(Orientation::Horizontal)
-                .spacing(6.0)
-                .keyed_children(keyed(badges))
+        badges.push(
+            Border::new()
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .content(w::badge(theme, b, w::BadgeTone::Accent))
                 .into(),
         );
     }
-    let corners: View = two_col(
-        card_corner(
-            theme,
-            cost_text(r),
-            t!("费用").to_string(),
-            theme.text,
-            theme.title_size,
-        ),
-        Border::new()
-            .grid_column(1)
-            .horizontal_alignment(HorizontalAlignment::Right)
-            .content(card_corner(
-                theme,
-                format!("{}%", fmt::trim_f(share, 1)),
-                t!("占比").to_string(),
-                theme.accent,
-                theme.h2_size,
-            ))
-            .into(),
-    );
-    // The corner already states the share; the bar only shows its shape.
-    let share_bar: View = Border::new()
-        .height(4.0)
-        .content(ProgressBar::new().value(share).maximum(100.0).minimum(0.0))
-        .into();
-    vstack(
-        8.0,
+    if let Some(b) = unpriced_badge(r.unpriced) {
+        badges.push(
+            Border::new()
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .content(w::badge(theme, b, w::BadgeTone::Warn))
+                .into(),
+        );
+    }
+    if !badges.is_empty() {
+        head.push(vstack(4.0, badges));
+    }
+    let middle = vstack(4.0, head);
+
+    let metrics = vstack(
+        6.0,
         vec![
-            corners,
-            vstack(4.0, head),
+            hairline(theme),
             vstack(
-                4.0,
+                3.0,
                 vec![
                     card_line(theme, t!("事件").to_string(), fmt::tokens_exact(r.events)),
                     card_line(
@@ -554,101 +824,100 @@ fn card_face(theme: &Theme, r: &Row, sort: HistorySort, selected: bool, tips: bo
                     card_line(theme, t!("最后活跃日").to_string(), fmt::day(r.last_ms)),
                 ],
             ),
-            share_bar,
         ],
-    )
+    );
+
+    let share_bar: View = Border::new()
+        .height(4.0)
+        .content(ProgressBar::new().value(share).maximum(100.0).minimum(0.0))
+        .into();
+
+    Grid::new()
+        .rows([
+            GridLength::Auto,
+            GridLength::STAR,
+            GridLength::Auto,
+            GridLength::Auto,
+        ])
+        .row_spacing(6.0)
+        .keyed_children([
+            KeyedView::new("corners", cell_rc(0, 0, corners)),
+            KeyedView::new("mid", cell_rc(0, 1, middle)),
+            KeyedView::new("metrics", cell_rc(0, 2, metrics)),
+            KeyedView::new("bar", cell_rc(0, 3, share_bar)),
+        ])
+        .into()
 }
 
-/// One card: fixed footprint, click to select. A merged card's click also
-/// toggles its stack open.
-fn card_view(
+/// One single (non-merged) card with tactile GPU hover lift, hand cursor and
+/// click-to-select toggle.
+#[allow(clippy::too_many_arguments)]
+fn single_card_view(
     theme: &Theme,
     r: &Row,
     sort: HistorySort,
     selected: bool,
+    hovered: bool,
+    animate: bool,
     sender: &LocalSender<Msg>,
-    clickable: bool,
-    tips: bool,
 ) -> View {
+    let (cw, ch) = card_dims(theme);
+    let (brush, border_t, pad) = card_chrome(theme, selected, hovered);
+    let key = r.key.clone();
+    let enter_key = r.key.clone();
+    let exit_key = r.key.clone();
+    let a11y = format!(
+        "{}{}",
+        tf!("{} · {} 事件", r.name, fmt::tokens_exact(r.events)),
+        if selected { t!("（已选中）") } else { "" }
+    );
+    let ty = if hovered {
+        -4.0
+    } else if selected {
+        -1.5
+    } else {
+        0.0
+    };
+    let sc = if hovered { 1.014 } else { 1.0 };
     let mut card = Border::new()
-        .width(CARD_W)
-        .height(CARD_H)
-        .padding(Thickness::uniform(CARD_PAD))
-        .background(theme.card_bg)
-        .border_brush(if selected {
-            theme.accent
-        } else {
-            theme.card_border
-        })
-        .border_thickness(if selected {
-            Thickness::uniform(2.0)
-        } else {
-            theme.card_border_thickness()
-        })
-        .corner_radius(CornerRadius::uniform(theme.radius));
-    if clickable {
-        // A deck cell carries its own handler, so its faces stay passive —
-        // two handlers on one click toggled the stack twice and closed it again.
-        let deck = r.variants > 1;
-        let key = r.key.clone();
-        let a11y = format!(
-            "{}{}",
-            tf!("{} · {} 事件", r.name, fmt::tokens_exact(r.events)),
-            if selected { t!("（已选中）") } else { "" }
-        );
-        card = card
-            .automation_name(a11y)
-            .on_pointer_pressed(sender.callback(move |_: PointerEventInfo| {
-                if deck {
-                    Msg::HistoryDeck(key.clone())
-                } else if selected {
-                    Msg::HistorySelect(None)
-                } else {
-                    Msg::HistorySelect(Some(key.clone()))
-                }
-            }));
+        .width(cw)
+        .height(ch)
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .vertical_alignment(VerticalAlignment::Top)
+        .padding(pad)
+        .background(opaque_card_brush(theme, 2))
+        .border_brush(brush)
+        .border_thickness(border_t)
+        .corner_radius(CornerRadius::uniform(theme.radius))
+        .pointer_cursor(InputSystemCursorShape::Hand)
+        .translation(0.0, ty)
+        .scale(sc, sc)
+        .automation_name(a11y)
+        .on_pointer_entered(
+            sender.callback(move |_: PointerEventInfo| Msg::HistoryHoverEnter(enter_key.clone())),
+        )
+        .on_pointer_exited(
+            sender.callback(move |_: PointerEventInfo| Msg::HistoryHoverExit(exit_key.clone())),
+        )
+        .on_pointer_pressed(sender.callback(move |_: PointerEventInfo| {
+            if selected {
+                Msg::HistorySelect(None)
+            } else {
+                Msg::HistorySelect(Some(key.clone()))
+            }
+        }));
+    if animate {
+        let d = Duration::from_millis(HOVER_MS);
+        card = card.translation_transition(d).scale_transition(d);
     }
-    // `content` returns the finished view, so it has to come last.
-    card.content(card_face(theme, r, sort, selected, tips))
+    card.content(card_face(theme, r, sort, selected, true))
         .into()
 }
 
-/// A merged card drawn as a deck: the front card with back cards peeking out
-/// behind it.
-fn deck_view(theme: &Theme, front: View) -> View {
-    let mut layers: Vec<View> = Vec::with_capacity(DECK_LAYERS + 1);
-    for i in (1..=DECK_LAYERS).rev() {
-        let off = DECK_STEP * i as f64;
-        layers.push(
-            Border::new()
-                .width(CARD_W)
-                .height(CARD_H)
-                .horizontal_alignment(HorizontalAlignment::Left)
-                .vertical_alignment(VerticalAlignment::Top)
-                .margin(Thickness::new(off, off, 0.0, 0.0))
-                .background(theme.card_bg)
-                .border_brush(theme.card_border)
-                .border_thickness(theme.card_border_thickness())
-                .corner_radius(CornerRadius::uniform(theme.radius))
-                .into(),
-        );
-    }
-    layers.push(
-        Border::new()
-            .horizontal_alignment(HorizontalAlignment::Left)
-            .vertical_alignment(VerticalAlignment::Top)
-            .content(front)
-            .into(),
-    );
-    Grid::new().keyed_children(keyed(layers)).into()
-}
-
-/// One spelling on the fanned face: name left, events right, plus the unpriced
-/// badge when that spelling never resolved to a price. One line, so four of
-/// them fit a card face.
+/// One spelling on the fanned face: name left, events right, plus warn tint
+/// when that spelling has unpriced events. Full spelling + pricing key sit in
+/// the tooltip.
 fn variant_mini(theme: &Theme, v: &HistoryVariant, tips: bool) -> View {
-    // The spelling needs the width: the unpriced state rides the value as a
-    // `⚠` prefix (the detail card still spells the count out).
     let warn = v.unpriced_events > 0;
     let value = format!(
         "{}{}",
@@ -661,21 +930,19 @@ fn variant_mini(theme: &Theme, v: &HistoryVariant, tips: bool) -> View {
         .vertical_alignment(VerticalAlignment::Center)
         .text_trimming(TextTrimming::CharacterEllipsis);
     let left: View = if tips {
-        let tip = if warn {
-            format!(
-                "{}\n{}",
-                v.name,
-                tf!("未计价 {}", fmt::tokens_exact(v.unpriced_events))
-            )
-        } else {
-            v.name.clone()
-        };
-        name.tooltip(tip)
+        let mut tip_lines = vec![v.name.clone()];
+        if let Some(p) = v.pricing.as_deref() {
+            tip_lines.push(format!("{}: {}", t!("计价键"), p));
+        }
+        if warn {
+            tip_lines.push(tf!("未计价 {}", fmt::tokens_exact(v.unpriced_events)));
+        }
+        name.tooltip(tip_lines.join("\n"))
     } else {
         name.into()
     };
     Border::new()
-        .padding(Thickness::xy(0.0, 6.0))
+        .padding(Thickness::xy(0.0, 5.0))
         .border_brush(theme.divider)
         .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
         .content(two_col(
@@ -694,17 +961,21 @@ fn variant_mini(theme: &Theme, v: &HistoryVariant, tips: bool) -> View {
         .into()
 }
 
-/// The fanned face of a deck: the row's spellings listed inside the card
-/// footprint, with the collapse button in the header. Fixed size on purpose —
-/// it swaps places with the stacked face instead of growing the cell.
+/// The fanned face of a deck: structured 3-row `Grid` (`[Auto, STAR, Auto]`)
+/// with a real wired "收起" button in the header and a clickable body below it
+/// — zero double-toggle and zero invisible tab stops when closed.
+#[allow(clippy::too_many_arguments)]
 fn fan_view(
     theme: &Theme,
     r: &Row,
     variants: &[HistoryVariant],
     selected: bool,
+    hovered: bool,
     open: bool,
+    sender: &LocalSender<Msg>,
 ) -> View {
-    let mut items: Vec<View> = Vec::with_capacity(FAN_MAX + 2);
+    let (cw, ch) = card_dims(theme);
+    let (brush, border_t, pad) = card_chrome(theme, selected, hovered);
     let title = TextBlock::new()
         .text(r.name.clone())
         .font_size(theme.body_size)
@@ -715,106 +986,271 @@ fn fan_view(
     // The collapse button only exists while the face is open — an invisible
     // button would otherwise sit in the tab order and take focus.
     let collapse: View = if open {
+        let key = r.key.clone();
         Border::new()
             .grid_column(1)
             .vertical_alignment(VerticalAlignment::Center)
-            .automation_name(t!("收起写法堆叠"))
-            .content(Button::new().content(t!("收起")))
+            .content(
+                Button::new()
+                    .padding(Thickness::xy(10.0, 3.0))
+                    .automation_name(t!("收起写法堆叠"))
+                    .on_click(sender.callback(move |_| Msg::HistoryDeck(key.clone())))
+                    .content(
+                        TextBlock::new()
+                            .text(t!("收起"))
+                            .font_size(theme.label_size),
+                    ),
+            )
             .into()
     } else {
         Border::new().grid_column(1).into()
     };
-    items.push(two_col(
-        if open {
+    let title_key = r.key.clone();
+    let title_cell: View = Border::new()
+        .background(Brush::Solid(Color::argb(0, 0, 0, 0)))
+        .pointer_cursor(InputSystemCursorShape::Hand)
+        .on_pointer_pressed(
+            sender.callback(move |_: PointerEventInfo| Msg::HistoryDeck(title_key.clone())),
+        )
+        .content(if open {
             title.tooltip(r.name.clone())
         } else {
             View::from(title)
-        },
-        collapse,
-    ));
-    for v in variants.iter().take(FAN_MAX) {
-        items.push(variant_mini(theme, v, open));
-    }
-    if variants.len() > FAN_MAX {
-        items.push(subtle_text(
-            theme,
-            tf!("其余 {} 种写法见详情卡", variants.len() - FAN_MAX),
-        ));
-    }
+        })
+        .into();
+    let head = two_col(title_cell, collapse);
+
+    let list_items: Vec<View> = variants
+        .iter()
+        .take(FAN_MAX)
+        .map(|v| variant_mini(theme, v, open))
+        .collect();
+    let body_key = r.key.clone();
+    let body_zone: View = Border::new()
+        .background(Brush::Solid(Color::argb(0, 0, 0, 0)))
+        .pointer_cursor(InputSystemCursorShape::Hand)
+        .on_pointer_pressed(
+            sender.callback(move |_: PointerEventInfo| Msg::HistoryDeck(body_key.clone())),
+        )
+        .content(vstack(2.0, list_items))
+        .into();
+
+    let foot_text = if variants.len() > FAN_MAX {
+        tf!("其余 {} 种写法见详情卡", variants.len() - FAN_MAX)
+    } else {
+        tf!("共 {} 种写法 · 详情见下方", variants.len())
+    };
+    let foot_key = r.key.clone();
+    let footer: View = Border::new()
+        .background(Brush::Solid(Color::argb(0, 0, 0, 0)))
+        .pointer_cursor(InputSystemCursorShape::Hand)
+        .on_pointer_pressed(
+            sender.callback(move |_: PointerEventInfo| Msg::HistoryDeck(foot_key.clone())),
+        )
+        .content(vstack(
+            6.0,
+            vec![hairline(theme), subtle_text(theme, foot_text)],
+        ))
+        .into();
+
     Border::new()
-        .width(CARD_W)
-        .height(CARD_H)
-        .padding(Thickness::uniform(CARD_PAD))
-        .background(theme.card_bg)
-        .border_brush(if selected {
-            theme.accent
-        } else {
-            theme.card_border
-        })
-        .border_thickness(if selected {
-            Thickness::uniform(2.0)
-        } else {
-            theme.card_border_thickness()
-        })
+        .width(cw)
+        .height(ch)
+        .padding(pad)
+        .background(opaque_card_brush(theme, 2))
+        .border_brush(brush)
+        .border_thickness(border_t)
         .corner_radius(CornerRadius::uniform(theme.radius))
-        .content(vstack(8.0, items))
+        .content(
+            Grid::new()
+                .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                .row_spacing(6.0)
+                .keyed_children([
+                    KeyedView::new("head", cell_rc(0, 0, head)),
+                    KeyedView::new("list", cell_rc(0, 1, body_zone)),
+                    KeyedView::new("foot", cell_rc(0, 2, footer)),
+                ]),
+        )
         .into()
 }
 
-/// A merged row's cell: both faces stay mounted and cross-fade, so opening or
-/// collapsing a deck animates without moving a single neighbour. The stacked
-/// face sits on top — while it is invisible its pointer handler still takes the
-/// click, which is exactly the toggle the container would send.
+/// A merged row's cell: 4 fixed-key compositor layers (`back-2`, `back-1`,
+/// `front`, `fan`). Hover gently fans the back cards out; clicking unfurls
+/// the spelling face in place with staggered back-card spread and zero layout
+/// shift. `is_hit_test_visible` routes tooltips and pointer events strictly to
+/// the visible face so closed decks never lose tooltips to an invisible layer.
+#[allow(clippy::too_many_arguments)]
 fn deck_cell(
     theme: &Theme,
     r: &Row,
     variants: &[HistoryVariant],
     sort: HistorySort,
     selected: bool,
+    hovered: bool,
     open: bool,
+    animate: bool,
     sender: &LocalSender<Msg>,
 ) -> View {
-    let key = r.key.clone();
-    let a11y = tf!(
-        "{} · {} 事件 · {} 种写法",
-        r.name,
-        fmt::tokens_exact(r.events),
-        r.variants
+    let (cw, ch) = card_dims(theme);
+    let cell_w = cw + DECK_STEP * DECK_LAYERS as f64;
+    let cell_h = ch + DECK_STEP * DECK_LAYERS as f64;
+    let a11y = format!(
+        "{}{}",
+        tf!(
+            "{} · {} 事件 · {} 种写法",
+            r.name,
+            fmt::tokens_exact(r.events),
+            r.variants
+        ),
+        if selected { t!("（已选中）") } else { "" }
     );
-    // Windows' "Animation effects" off → swap without a transition.
-    let animate = crate::edge_route::system_animations_enabled();
-    let fade = std::time::Duration::from_millis(DECK_FADE_MS);
-    let mut fan_layer = Border::new().opacity(if open { 1.0 } else { 0.0 }).scale(
-        if open { 1.0 } else { DECK_FACE_SCALE },
-        if open { 1.0 } else { DECK_FACE_SCALE },
-    );
-    let mut deck_layer = Border::new().opacity(if open { 0.0 } else { 1.0 }).scale(
-        if open { DECK_FACE_SCALE } else { 1.0 },
-        if open { DECK_FACE_SCALE } else { 1.0 },
-    );
+
+    // Back cards: passive depth layers with staggered breathing on hover and
+    // soft spread-out fade when unfurled.
+    let back_layer = |depth: usize, ms: u64| -> View {
+        let base_off = DECK_STEP * depth as f64;
+        let (tx, ty, sc, op) = if open {
+            if depth == 2 {
+                (10.0, 8.0, 0.92, 0.12)
+            } else {
+                (6.0, 5.0, 0.95, 0.28)
+            }
+        } else if hovered {
+            if depth == 2 {
+                (5.0, 3.5, 0.99, 0.56)
+            } else {
+                (2.5, 2.0, 0.996, 0.84)
+            }
+        } else if depth == 2 {
+            (0.0, 0.0, 0.985, 0.42)
+        } else {
+            (0.0, 0.0, 0.992, 0.72)
+        };
+        let mut b = Border::new()
+            .width(cw)
+            .height(ch)
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .vertical_alignment(VerticalAlignment::Top)
+            .margin(Thickness::new(base_off, base_off, 0.0, 0.0))
+            .background(opaque_card_brush(theme, if depth == 2 { 1 } else { 2 }))
+            .border_brush(theme.card_border)
+            .border_thickness(theme.card_border_thickness())
+            .corner_radius(CornerRadius::uniform(theme.radius))
+            .is_hit_test_visible(false)
+            .translation(tx, ty)
+            .scale(sc, sc)
+            .opacity(op);
+        if animate {
+            let d = Duration::from_millis(ms);
+            b = b
+                .translation_transition(d)
+                .scale_transition(d)
+                .opacity_transition(d);
+        }
+        b.into()
+    };
+
+    // Front summary face: interactive when closed, lifts and recedes when open.
+    let (front_brush, front_border, front_pad) = card_chrome(theme, selected, hovered);
+    let front_ty = if open {
+        -10.0
+    } else if hovered {
+        -4.0
+    } else if selected {
+        -1.5
+    } else {
+        0.0
+    };
+    let front_sc = if open {
+        DECK_FACE_SCALE
+    } else if hovered {
+        1.014
+    } else {
+        1.0
+    };
+    let front_key = r.key.clone();
+    let enter_key = r.key.clone();
+    let exit_key = r.key.clone();
+    let mut front_layer = Border::new()
+        .width(cw)
+        .height(ch)
+        .padding(front_pad)
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .vertical_alignment(VerticalAlignment::Top)
+        .background(opaque_card_brush(theme, 2))
+        .border_brush(front_brush)
+        .border_thickness(front_border)
+        .corner_radius(CornerRadius::uniform(theme.radius))
+        .pointer_cursor(InputSystemCursorShape::Hand)
+        .is_hit_test_visible(!open)
+        .automation_name(a11y)
+        .translation(0.0, front_ty)
+        .scale(front_sc, front_sc)
+        .opacity(if open { 0.0 } else { 1.0 })
+        .on_pointer_entered(
+            sender.callback(move |_: PointerEventInfo| Msg::HistoryHoverEnter(enter_key.clone())),
+        )
+        .on_pointer_exited(
+            sender.callback(move |_: PointerEventInfo| Msg::HistoryHoverExit(exit_key.clone())),
+        )
+        .on_pointer_pressed(
+            sender.callback(move |_: PointerEventInfo| Msg::HistoryDeck(front_key.clone())),
+        );
     if animate {
-        fan_layer = fan_layer.opacity_transition(fade).scale_transition(fade);
-        deck_layer = deck_layer.opacity_transition(fade).scale_transition(fade);
+        let d = Duration::from_millis(DECK_FRONT_MS);
+        front_layer = front_layer
+            .translation_transition(d)
+            .scale_transition(d)
+            .opacity_transition(d);
     }
-    // The fanned face goes last so it owns the pointer while it is the visible
-    // one — the hidden deck layer must not swallow its button or tooltips.
-    let fan_layer: View = fan_layer
-        .content(fan_view(theme, r, variants, selected, open))
+    let front_view: View = front_layer
+        .content(card_face(theme, r, sort, selected, !open))
         .into();
-    let deck_layer: View = deck_layer
-        .content(deck_view(
-            theme,
-            card_view(theme, r, sort, selected, sender, false, !open),
+
+    // Fanned variants face: rises cleanly into place when open.
+    let fan_ty = if open {
+        if hovered { -1.5 } else { 0.0 }
+    } else {
+        10.0
+    };
+    let fan_sc = if open { 1.0 } else { DECK_FACE_SCALE };
+    let fan_enter = r.key.clone();
+    let fan_exit = r.key.clone();
+    let mut fan_layer = Border::new()
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .vertical_alignment(VerticalAlignment::Top)
+        .is_hit_test_visible(open)
+        .translation(0.0, fan_ty)
+        .scale(fan_sc, fan_sc)
+        .opacity(if open { 1.0 } else { 0.0 })
+        .on_pointer_entered(
+            sender.callback(move |_: PointerEventInfo| Msg::HistoryHoverEnter(fan_enter.clone())),
+        )
+        .on_pointer_exited(
+            sender.callback(move |_: PointerEventInfo| Msg::HistoryHoverExit(fan_exit.clone())),
+        );
+    if animate {
+        let d = Duration::from_millis(DECK_FAN_MS);
+        fan_layer = fan_layer
+            .translation_transition(d)
+            .scale_transition(d)
+            .opacity_transition(d);
+    }
+    let fan_view: View = fan_layer
+        .content(fan_view(
+            theme, r, variants, selected, hovered, open, sender,
         ))
         .into();
+
     Border::new()
-        .width(CARD_W + DECK_STEP * DECK_LAYERS as f64)
-        .height(CARD_H + DECK_STEP * DECK_LAYERS as f64)
-        .automation_name(a11y)
-        .on_pointer_pressed(
-            sender.callback(move |_: PointerEventInfo| Msg::HistoryDeck(key.clone())),
-        )
-        .content(Grid::new().keyed_children(keyed(vec![deck_layer, fan_layer])))
+        .width(cell_w)
+        .height(cell_h)
+        .content(Grid::new().keyed_children([
+            KeyedView::new("back-2", back_layer(2, DECK_BACK2_MS)),
+            KeyedView::new("back-1", back_layer(1, DECK_BACK1_MS)),
+            KeyedView::new("front", front_view),
+            KeyedView::new("fan", fan_view),
+        ]))
         .into()
 }
 
@@ -823,8 +1259,9 @@ fn deck_cell(
 fn card_grid(theme: &Theme, cards: Vec<(String, View)>, cols: usize) -> View {
     let cols = cols.max(1);
     let rows = cards.len().div_ceil(cols);
-    let cell_w = CARD_W + DECK_STEP * DECK_LAYERS as f64;
-    let cell_h = CARD_H + DECK_STEP * DECK_LAYERS as f64;
+    let (cw, ch) = card_dims(theme);
+    let cell_w = cw + DECK_STEP * DECK_LAYERS as f64;
+    let cell_h = ch + DECK_STEP * DECK_LAYERS as f64;
     let grid = Grid::new()
         .columns(vec![GridLength::Pixel(cell_w); cols])
         .rows(vec![GridLength::Auto; rows])
@@ -846,13 +1283,18 @@ fn card_grid(theme: &Theme, cards: Vec<(String, View)>, cols: usize) -> View {
                 ),
             )
         }));
+    // Small top/side pad gives lifted hover cards room so they never kiss the
+    // outer card border.
     Border::new()
+        .padding(Thickness::new(4.0, 6.0, 4.0, 2.0))
         .horizontal_alignment(HorizontalAlignment::Center)
         .content(grid)
         .into()
 }
 
-/// Page controls under the deck: previous / next plus the position line.
+/// Symmetric page controls under the deck: prev/next stay mounted in fixed
+/// slots (disabled at boundaries) so rapid clicks never shift the button away
+/// from the pointer.
 fn pager(
     theme: &Theme,
     page: usize,
@@ -860,28 +1302,61 @@ fn pager(
     total: usize,
     ctx: &mut ViewContext<Shell>,
 ) -> View {
-    let mut nav: Vec<View> = Vec::new();
-    if page > 0 {
+    if pages <= 1 {
+        return TextBlock::new()
+            .text(tf!("共 {} 张", total))
+            .font_size(theme.label_size)
+            .foreground(theme.subtle)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .into();
+    }
+    let mut nav: Vec<View> = Vec::with_capacity(5);
+    if pages > 3 {
         nav.push(
             Button::new()
-                .on_click(ctx.callback(move |_| Msg::HistoryPage(page - 1)))
-                .content(t!("← 上一页"))
+                .is_enabled(page > 0)
+                .automation_name(t!("首页"))
+                .on_click(ctx.callback(|_| Msg::HistoryPage(0)))
+                .content("«")
                 .into(),
         );
     }
     nav.push(
-        TextBlock::new()
-            .text(tf!("第 {} / {} 页 · 共 {} 张", page + 1, pages, total))
-            .font_size(theme.body_size)
-            .foreground(theme.subtle)
-            .vertical_alignment(VerticalAlignment::Center)
+        Button::new()
+            .is_enabled(page > 0)
+            .on_click(ctx.callback(move |_| Msg::HistoryPage(page.saturating_sub(1))))
+            .content(t!("← 上一页"))
             .into(),
     );
-    if page + 1 < pages {
+    nav.push(
+        Border::new()
+            .min_width(148.0)
+            .vertical_alignment(VerticalAlignment::Center)
+            .content(
+                TextBlock::new()
+                    .text(tf!("第 {} / {} 页 · 共 {} 张", page + 1, pages, total))
+                    .font_size(theme.body_size)
+                    .foreground(theme.subtle)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .vertical_alignment(VerticalAlignment::Center),
+            )
+            .into(),
+    );
+    nav.push(
+        Button::new()
+            .is_enabled(page + 1 < pages)
+            .on_click(ctx.callback(move |_| Msg::HistoryPage(page + 1)))
+            .content(t!("下一页 →"))
+            .into(),
+    );
+    if pages > 3 {
+        let last = pages - 1;
         nav.push(
             Button::new()
-                .on_click(ctx.callback(move |_| Msg::HistoryPage(page + 1)))
-                .content(t!("下一页 →"))
+                .is_enabled(page < last)
+                .automation_name(t!("末页"))
+                .on_click(ctx.callback(move |_| Msg::HistoryPage(last)))
+                .content("»")
                 .into(),
         );
     }
@@ -893,9 +1368,8 @@ fn pager(
         .into()
 }
 
-/// 1-DIP full-width ruler inside the table card: its surface metrics report the
-/// exact width a row must span (`Msg::SetHistoryWidth`, whole DIPs only, so a
-/// resize drag rebuilds only the realized rows).
+/// 1-DIP full-width ruler overlaid at the top of the deck card (zero vertical
+/// gap, zero hit-testing, outside any inner ScrollViewer).
 fn history_ruler(ctx: &mut ViewContext<Shell>, ruler: &ElementRef<SwapChainPanel>) -> View {
     let on_width = ctx.callback(|w: f64| Msg::SetHistoryWidth(w));
     ctx.use_effect("history-ruler", (), {
@@ -914,14 +1388,32 @@ fn history_ruler(ctx: &mut ViewContext<Shell>, ruler: &ElementRef<SwapChainPanel
             Some(Box::new(move || drop(obs)))
         }
     });
-    SwapChainPanel::new().element_ref(ruler).height(1.0).into()
+    SwapChainPanel::new()
+        .element_ref(ruler)
+        .height(1.0)
+        .vertical_alignment(VerticalAlignment::Top)
+        .is_hit_test_visible(false)
+        .into()
 }
 
 // ----------------------------------------------------------------- detail
 
-fn metric_cell(theme: &Theme, label: &str, value: Option<f64>, estimated: bool) -> View {
+/// Faint tinted sub-surface that groups related metrics inside the detail card
+/// consistently in both light and dark themes.
+fn sub_surface(theme: &Theme, content: View) -> View {
+    Border::new()
+        .padding(Thickness::xy(12.0, 10.0))
+        .background(Brush::Solid(Color::argb(12, 128, 128, 128)))
+        .border_brush(theme.divider)
+        .border_thickness(Thickness::uniform(1.0))
+        .corner_radius(CornerRadius::uniform((theme.radius - 2.0).max(4.0)))
+        .content(content)
+        .into()
+}
+
+fn stat_cell(theme: &Theme, label: &str, value: String, muted: bool) -> View {
     vstack(
-        4.0,
+        3.0,
         vec![
             TextBlock::new()
                 .text(tr(label))
@@ -929,12 +1421,81 @@ fn metric_cell(theme: &Theme, label: &str, value: Option<f64>, estimated: bool) 
                 .font_size(theme.label_size)
                 .into(),
             TextBlock::new()
-                .text(rate_text(value, estimated))
-                .foreground(theme.text)
+                .text(value)
+                .foreground(if muted { theme.subtle } else { theme.text })
                 .font_size(theme.body_size)
                 .font_weight(FontWeight::SEMI_BOLD)
                 .into(),
         ],
+    )
+}
+
+fn metric_cell(theme: &Theme, label: &str, value: Option<f64>, estimated: bool) -> View {
+    stat_cell(theme, label, rate_text(value, estimated), value.is_none())
+}
+
+/// Even `Grid` without `reflow_grid`'s 4-column cap, so 5 throughput rates or
+/// 6 token classes can sit on one clean balanced horizontal row.
+fn metric_grid(theme: &Theme, items: Vec<View>, cols: usize) -> View {
+    let cols = cols.clamp(1, items.len().max(1));
+    let rows = items.len().div_ceil(cols);
+    Grid::new()
+        .columns(vec![GridLength::STAR; cols])
+        .rows(vec![GridLength::Auto; rows])
+        .column_spacing(theme.gap)
+        .row_spacing(theme.gap)
+        .keyed_children(items.into_iter().enumerate().map(|(i, v)| {
+            KeyedView::new(i as u64, cell_rc((i % cols) as i32, (i / cols) as i32, v))
+        }))
+        .into()
+}
+
+/// Six token-class cells in a single unified visual style matching `rates_block`:
+/// 6×1 on wide screens, 3×2 on medium, 2×3 on narrow.
+fn token_classes_block(theme: &Theme, m: &HistoryMetrics, width: f64) -> View {
+    let cols = if width > 0.0 && width < 520.0 {
+        2
+    } else if width > 0.0 && width < 820.0 {
+        3
+    } else {
+        6
+    };
+    let items: Vec<View> = [
+        ("输入", m.input),
+        ("输出", m.output),
+        ("缓存读", m.cache_read),
+        ("缓存写", m.cache_write),
+        ("推理", m.reasoning),
+        ("未分类", m.unclassified),
+    ]
+    .into_iter()
+    .map(|(label, v)| stat_cell(theme, label, sparse(v), v == 0))
+    .collect();
+    sub_surface(theme, metric_grid(theme, items, cols))
+}
+
+/// Five throughput metrics — fits on a single balanced 5-column row at standard
+/// window widths instead of stranding "解码" as a 4+1 orphan.
+fn rates_block(theme: &Theme, m: &HistoryMetrics, width: f64) -> View {
+    let est = m.speed_est_ms > 0;
+    let rates: Vec<(&str, Option<f64>, bool)> = vec![
+        ("输出", m.output_tps(), est),
+        ("输入", m.input_tps(), est),
+        ("总吞吐", m.total_tps(), est),
+        ("预填", m.prefill_tps(), false),
+        ("解码", m.decode_tps(), est),
+    ];
+    let rate_cols = fit_cols(width, 136.0, 12.0, 5);
+    sub_surface(
+        theme,
+        metric_grid(
+            theme,
+            rates
+                .into_iter()
+                .map(|(label, v, e)| metric_cell(theme, label, v, e))
+                .collect(),
+            rate_cols,
+        ),
     )
 }
 
@@ -947,20 +1508,33 @@ fn head_text(theme: &Theme, label: &str, right: bool) -> View {
 }
 
 /// Every raw spelling the row folds in: name | events | unpriced | pricing key.
-fn variants_table(theme: &Theme, variants: &[HistoryVariant]) -> View {
+fn variants_table(theme: &Theme, variants: &[HistoryVariant], width: f64) -> View {
     let k = font_scale(theme);
-    let cols = vec![
-        GridLength::STAR,
-        GridLength::Pixel(88.0 * k),
-        GridLength::Pixel(88.0 * k),
-        GridLength::Pixel(160.0 * k),
-    ];
-    let head = Grid::new().columns(cols.clone()).keyed_children(keyed(vec![
-        cell(0, head_text(theme, t!("写法"), false)),
-        cell(1, head_text(theme, t!("事件"), true)),
-        cell(2, head_text(theme, t!("未计价"), true)),
-        cell(3, head_text(theme, t!("计价键"), false)),
-    ]));
+    let narrow = width > 0.0 && width < 620.0;
+    let cols = if narrow {
+        vec![
+            GridLength::STAR,
+            GridLength::Pixel(74.0 * k),
+            GridLength::Pixel(74.0 * k),
+            GridLength::Pixel(112.0 * k),
+        ]
+    } else {
+        vec![
+            GridLength::STAR,
+            GridLength::Pixel(92.0 * k),
+            GridLength::Pixel(92.0 * k),
+            GridLength::Pixel(180.0 * k),
+        ]
+    };
+    let head = Grid::new()
+        .columns(cols.clone())
+        .column_spacing(14.0)
+        .keyed_children(keyed(vec![
+            cell(0, head_text(theme, t!("写法"), false)),
+            cell(1, head_text(theme, t!("事件"), true)),
+            cell(2, head_text(theme, t!("未计价"), true)),
+            cell(3, head_text(theme, t!("计价键"), false)),
+        ]));
     let mut rows: Vec<View> = vec![
         Border::new()
             .padding(Thickness::xy(10.0, 6.0))
@@ -973,6 +1547,7 @@ fn variants_table(theme: &Theme, variants: &[HistoryVariant]) -> View {
         let unpriced: View = if v.unpriced_events > 0 {
             Border::new()
                 .horizontal_alignment(HorizontalAlignment::Right)
+                .vertical_alignment(VerticalAlignment::Center)
                 .content(w::badge(
                     theme,
                     fmt::tokens_exact(v.unpriced_events),
@@ -984,22 +1559,26 @@ fn variants_table(theme: &Theme, variants: &[HistoryVariant]) -> View {
                 .foreground(theme.subtle)
                 .into()
         };
+        let pricing_text = v.pricing.clone().unwrap_or_else(|| "—".into());
+        let pricing_cell: View = if v.pricing.is_some() {
+            dtext(theme, pricing_text.clone(), false)
+                .foreground(theme.subtle)
+                .tooltip(pricing_text)
+        } else {
+            dtext(theme, pricing_text, false)
+                .foreground(theme.subtle)
+                .into()
+        };
         let cells: Vec<View> = vec![
-            cell(0, dtext(theme, v.name.clone(), false).into()),
+            cell(
+                0,
+                dtext(theme, v.name.clone(), false).tooltip(v.name.clone()),
+            ),
             cell(1, dtext(theme, fmt::tokens_exact(v.events), true).into()),
             cell(2, unpriced),
-            cell(
-                3,
-                dtext(
-                    theme,
-                    v.pricing.clone().unwrap_or_else(|| "—".into()),
-                    false,
-                )
-                .foreground(theme.subtle)
-                .into(),
-            ),
+            cell(3, pricing_cell),
         ];
-        let mut row = Border::new().padding(Thickness::xy(10.0, 5.0));
+        let mut row = Border::new().padding(Thickness::xy(10.0, 6.0));
         if theme.line_separators {
             row = row
                 .border_brush(theme.divider)
@@ -1012,6 +1591,7 @@ fn variants_table(theme: &Theme, variants: &[HistoryVariant]) -> View {
             row.content(
                 Grid::new()
                     .columns(cols.clone())
+                    .column_spacing(14.0)
                     .keyed_children(keyed(cells)),
             )
             .into(),
@@ -1025,17 +1605,20 @@ fn variants_table(theme: &Theme, variants: &[HistoryVariant]) -> View {
 const BREAKDOWN_ROWS: usize = 8;
 
 /// Composition of a row: a model breaks down by source, a source by model.
-/// Ranked by cost; past `BREAKDOWN_ROWS` the rest is summed into one row so the
-/// card stays a fixed height no matter how wide the dimension is.
-fn breakdown_list(theme: &Theme, items: &[HistoryBreakdown], by_app: bool) -> View {
+/// Ranked by cost; past `BREAKDOWN_ROWS` the rest is summed into one row.
+fn breakdown_list(theme: &Theme, items: &[HistoryBreakdown], by_app: bool, width: f64) -> View {
     let mut ranked: Vec<&HistoryBreakdown> = items.iter().collect();
     ranked.sort_by(|a, b| {
         b.cost_usd
             .total_cmp(&a.cost_usd)
             .then_with(|| a.name.cmp(&b.name))
     });
-    // The bar is a share of the whole list, so the total spans the tail too.
     let total: f64 = ranked.iter().map(|b| b.tokens as f64).sum();
+    let name_w = if width > 0.0 && width < 680.0 {
+        170.0
+    } else {
+        240.0
+    };
     let (head, tail) = ranked.split_at(ranked.len().min(BREAKDOWN_ROWS));
     let mut rows: Vec<View> = head
         .iter()
@@ -1048,12 +1631,12 @@ fn breakdown_list(theme: &Theme, items: &[HistoryBreakdown], by_app: bool) -> Vi
             bar_row(
                 theme,
                 TextBlock::new()
-                    .text(name)
+                    .text(name.clone())
                     .font_size(theme.body_size)
                     .text_trimming(TextTrimming::CharacterEllipsis)
                     .vertical_alignment(VerticalAlignment::Center)
-                    .into(),
-                260.0,
+                    .tooltip(name),
+                name_w,
                 Some(pct(b.tokens as f64, total)),
                 vec![
                     (120.0, side_text(theme, fmt::tokens_exact(b.tokens))),
@@ -1066,19 +1649,20 @@ fn breakdown_list(theme: &Theme, items: &[HistoryBreakdown], by_app: bool) -> Vi
         let (events, tokens, cost) = tail.iter().fold((0u64, 0u64, 0.0f64), |acc, b| {
             (acc.0 + b.events, acc.1 + b.tokens, acc.2 + b.cost_usd)
         });
+        let rest_label = tf!(
+            "其余 {} 项 · {} 事件",
+            tail.len(),
+            fmt::tokens_exact(events)
+        );
         rows.push(bar_row(
             theme,
             TextBlock::new()
-                .text(tf!(
-                    "其余 {} 项 · {} 事件",
-                    tail.len(),
-                    fmt::tokens_exact(events)
-                ))
+                .text(rest_label.clone())
                 .font_size(theme.body_size)
                 .text_trimming(TextTrimming::CharacterEllipsis)
                 .vertical_alignment(VerticalAlignment::Center)
-                .into(),
-            260.0,
+                .tooltip(rest_label),
+            name_w,
             Some(pct(tokens as f64, total)),
             vec![
                 (120.0, side_text(theme, fmt::tokens_exact(tokens))),
@@ -1089,8 +1673,41 @@ fn breakdown_list(theme: &Theme, items: &[HistoryBreakdown], by_app: bool) -> Vi
     vstack(0.0, rows)
 }
 
-/// `hidden_by_filter`: the selected row still resolves, but the search box
-/// hides it from the table, so the card has to say which row it belongs to.
+/// Detail card title row: `Grid([STAR, Auto])` so long names ellipsis cleanly
+/// without ever pushing badges past the right border.
+fn detail_title_row(theme: &Theme, title_text: String, badges: Vec<View>) -> View {
+    let title: View = TextBlock::new()
+        .text(title_text.clone())
+        .font_size(theme.h2_size)
+        .font_weight(FontWeight::SEMI_BOLD)
+        .text_trimming(TextTrimming::CharacterEllipsis)
+        .vertical_alignment(VerticalAlignment::Center)
+        .tooltip(title_text);
+    if badges.is_empty() {
+        return title;
+    }
+    let badge_strip: View = Border::new()
+        .grid_column(1)
+        .vertical_alignment(VerticalAlignment::Center)
+        .content(
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
+                .keyed_children(keyed(badges)),
+        )
+        .into();
+    Grid::new()
+        .columns([GridLength::STAR, GridLength::Auto])
+        .column_spacing(10.0)
+        .keyed_children([
+            KeyedView::new("title", cell(0, title)),
+            KeyedView::new("badges", badge_strip),
+        ])
+        .into()
+}
+
+/// `hidden_by_filter`: the selected row still resolves, but the current page
+/// or search filter hides it from the deck, so the card says so.
 #[allow(clippy::too_many_arguments)]
 fn detail_card(
     theme: &Theme,
@@ -1108,93 +1725,37 @@ fn detail_card(
     } else {
         row.name.clone()
     };
-    let mut title: Vec<View> = vec![
-        // The ellipsis eats the long tail of a model id, so the tooltip hands
-        // the whole name back (one layer — the card carries no tooltip of its
-        // own).
-        TextBlock::new()
-            .text(title_text.clone())
-            .font_size(theme.h2_size)
-            .font_weight(FontWeight::SEMI_BOLD)
-            .text_trimming(TextTrimming::CharacterEllipsis)
-            .vertical_alignment(VerticalAlignment::Center)
-            .tooltip(title_text),
-    ];
+    let mut badges: Vec<View> = Vec::new();
     if let Some(b) = reason_badge(&row.reason) {
-        title.push(w::badge(theme, b.to_string(), w::BadgeTone::Accent));
+        badges.push(w::badge(theme, b.to_string(), w::BadgeTone::Accent));
     }
     if let Some(b) = variant_badge(row.variants.len()) {
-        title.push(w::badge(theme, b, w::BadgeTone::Muted));
+        badges.push(w::badge(theme, b, w::BadgeTone::Muted));
     }
+    let span_line = if row.first_ms.is_some() {
+        tf!(
+            "首次 {} · 最后活跃日 {} · 活跃 {} 天",
+            fmt::day(row.first_ms),
+            fmt::day(row.last_ms),
+            row.active_days
+        )
+    } else {
+        t!("无时间戳记录").to_string()
+    };
     let mut body: Vec<View> = vec![
-        StackPanel::new()
-            .orientation(Orientation::Horizontal)
-            .spacing(8.0)
-            .keyed_children(keyed(title))
-            .into(),
-        subtle_text(
-            theme,
-            tf!(
-                "首次 {} · 最后活跃日 {} · 活跃 {} 天",
-                fmt::day(row.first_ms),
-                fmt::day(row.last_ms),
-                row.active_days
-            ),
-        ),
-        // The card face carries the headline figures; the six token classes
-        // live here, where there is room for them.
-        Grid::new()
-            .columns([GridLength::STAR, GridLength::STAR])
-            .rows([GridLength::Auto; 3])
-            .column_spacing(16.0)
-            .row_spacing(4.0)
-            .keyed_children(
-                [
-                    ("输入", m.input),
-                    ("输出", m.output),
-                    ("缓存读", m.cache_read),
-                    ("缓存写", m.cache_write),
-                    ("推理", m.reasoning),
-                    ("未分类", m.unclassified),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (label, v))| {
-                    KeyedView::new(
-                        i as u64,
-                        cell_rc(
-                            (i % 2) as i32,
-                            (i / 2) as i32,
-                            card_line(theme, tr(label).to_string(), sparse(v)),
-                        ),
-                    )
-                }),
-            )
-            .into(),
+        detail_title_row(theme, title_text, badges),
+        subtle_text(theme, span_line),
+        token_classes_block(theme, m, args.width),
     ];
     if hidden_by_filter {
         body.push(subtle_text(theme, t!("选中行不在当前页").to_string()));
     }
-    // ≈ marks timestamp-derived timing; prefill comes from reported TTFT, so
-    // it is never estimated.
-    let est = m.speed_est_ms > 0;
-    let rates: Vec<(&str, Option<f64>, bool)> = vec![
-        ("输出", m.output_tps(), est),
-        ("输入", m.input_tps(), est),
-        ("总吞吐", m.total_tps(), est),
-        ("预填", m.prefill_tps(), false),
-        ("解码", m.decode_tps(), est),
-    ];
-    body.push(reflow_grid(
-        theme,
-        rates
-            .into_iter()
-            .map(|(label, v, e)| metric_cell(theme, label, v, e))
-            .collect(),
-        cols,
-    ));
-    body.push(w::section_header(theme, Symbol::Bullets, t!("写法变体")));
-    body.push(variants_table(theme, &row.variants));
+    body.push(rates_block(theme, m, args.width));
+    // Source (App) rows don't have model spelling variants or pricing keys.
+    if !is_app {
+        body.push(w::section_header(theme, Symbol::Bullets, t!("写法变体")));
+        body.push(variants_table(theme, &row.variants, args.width));
+    }
     if !row.breakdown.is_empty() {
         body.push(w::section_header(
             theme,
@@ -1205,14 +1766,14 @@ fn detail_card(
                 t!("按来源")
             },
         ));
-        body.push(breakdown_list(theme, &row.breakdown, !is_app));
+        body.push(breakdown_list(theme, &row.breakdown, !is_app, args.width));
     }
-    let buckets = vm.trend_buckets(row);
+    let buckets = &args.cache.trend_buckets;
     if !buckets.is_empty() {
         body.push(w::section_header(theme, Symbol::FourBars, t!("每日趋势")));
         body.push(w::trend_strip(
             theme,
-            &buckets,
+            buckets,
             args.trend,
             args.trend_avg,
             false,
@@ -1229,10 +1790,90 @@ fn detail_card(
             ),
         ));
     }
-    if vm.peer_events > 0 {
+    // Per-row peer event count — never falsely blame a local-only row with the
+    // view-wide `vm.peer_events`.
+    if m.peer_events > 0 {
         body.push(subtle_text(
             theme,
-            tf!("含对端设备 {} 条", fmt::tokens_exact(vm.peer_events)),
+            tf!("含对端设备 {} 条", fmt::tokens_exact(m.peer_events)),
+        ));
+    }
+    if vm.local_only {
+        body.push(subtle_text(theme, t!("仅本机数据").to_string()));
+    }
+    w::card(theme, vstack(theme.gap, body))
+}
+
+/// Real detail card for a `模型×来源` cross card: full 6 token classes, 5 speed
+/// rates, cost/unpriced/peer indicators, and direct jump buttons into either
+/// single-dimension detail view.
+fn cross_detail_card(
+    theme: &Theme,
+    vm: &HistoryVm,
+    row: &HistoryCrossRow,
+    args: &HistoryArgs,
+    hidden_by_filter: bool,
+    ctx: &mut ViewContext<Shell>,
+) -> View {
+    let m = &row.metrics;
+    let source_label = app_display(&row.app).to_string();
+    let badges = vec![w::badge(theme, source_label.clone(), w::BadgeTone::Accent)];
+    let summary_line = tf!(
+        "估算费用 {} · {} 事件 · 活跃 {}",
+        metrics_cost_text(m),
+        fmt::tokens_exact(m.events),
+        fmt::duration(Some(m.active_ms as i64))
+    );
+    let model_key = row.model_key.clone();
+    let app_key = format!("A:{}", row.app);
+    let actions: View = StackPanel::new()
+        .orientation(Orientation::Horizontal)
+        .spacing(8.0)
+        .keyed_children([
+            KeyedView::new(
+                "jump-model",
+                Button::new()
+                    .on_click(ctx.callback(move |_| Msg::HistoryJumpTo {
+                        dim: HistoryDim::Models,
+                        key: model_key.clone(),
+                    }))
+                    .content(t!("查看模型详情")),
+            ),
+            KeyedView::new(
+                "jump-app",
+                Button::new()
+                    .on_click(ctx.callback(move |_| Msg::HistoryJumpTo {
+                        dim: HistoryDim::Apps,
+                        key: app_key.clone(),
+                    }))
+                    .content(t!("查看来源详情")),
+            ),
+        ])
+        .into();
+
+    let mut body: Vec<View> = vec![
+        detail_title_row(theme, row.model_name.clone(), badges),
+        subtle_text(theme, summary_line),
+        token_classes_block(theme, m, args.width),
+    ];
+    if hidden_by_filter {
+        body.push(subtle_text(theme, t!("选中行不在当前页").to_string()));
+    }
+    body.push(rates_block(theme, m, args.width));
+    body.push(actions);
+    if m.unpriced_events > 0 {
+        body.push(warn_text(
+            theme,
+            tf!(
+                "⚠ {} 条事件缺少可用价格，费用不含它们",
+                fmt::tokens_exact(m.unpriced_events)
+            ),
+        ));
+    }
+    if m.peer_events > 0 {
+        body.push(subtle_text(
+            theme,
+            tf!("含对端设备 {} 条", fmt::tokens_exact(m.peer_events)),
         ));
     }
     if vm.local_only {
@@ -1254,11 +1895,58 @@ pub fn history_page(
     };
     let vm = &s.history;
     let cols = fit_cols(args.width, REFLOW_MIN_CELL, 12.0, WIDTH_TIERS);
+    let animate = crate::edge_route::system_animations_enabled();
 
-    // ---- header: the same range selector the overview / speed pages carry.
-    // 「自定义」 is only offered where the calendar / hour dial can edit it —
-    // this page renders neither, so the item appears just to show that the
-    // current window *is* a custom one; picking it again stays put.
+    // Attach persistent GPU compositor hosts for deck and detail animations.
+    args.deck_host.attach(ctx, "history-deck-host");
+    args.detail_host.attach(ctx, "history-detail-host");
+    ctx.use_effect("history-deck-anim", args.deck_motion, {
+        let host = args.deck_host.clone();
+        let (gen_id, dir) = args.deck_motion;
+        move || {
+            if gen_id > 0 {
+                if dir != 0 {
+                    host.animate_enter(
+                        f64::from(dir) * 42.0,
+                        0.0,
+                        0.28,
+                        Duration::from_millis(PAGE_GLIDE_MS),
+                        0.92,
+                        16.5,
+                    );
+                } else {
+                    host.animate_enter(
+                        0.0,
+                        14.0,
+                        0.36,
+                        Duration::from_millis(SETTLE_GLIDE_MS),
+                        0.95,
+                        18.0,
+                    );
+                }
+            }
+            None
+        }
+    });
+    ctx.use_effect("history-detail-anim", args.detail_motion, {
+        let host = args.detail_host.clone();
+        let gen_id = args.detail_motion;
+        move || {
+            if gen_id > 0 {
+                host.animate_enter(
+                    0.0,
+                    14.0,
+                    0.30,
+                    Duration::from_millis(DETAIL_REVEAL_MS),
+                    0.94,
+                    17.5,
+                );
+            }
+            None
+        }
+    });
+
+    // ---- header: same range selector the overview / speed pages carry.
     let is_custom = matches!(vm.range, Range::Custom { .. });
     let cur_range = vm.range;
     let range_items: Vec<KeyedView> = Range::LIST
@@ -1313,7 +2001,7 @@ pub fn history_page(
         ],
     )];
 
-    // ---- KPI strip.
+    // ---- KPI strip (3 + 3).
     let span = &vm.span;
     let merge = &vm.merge;
     let unpriced_tag =
@@ -1394,26 +2082,19 @@ pub fn history_page(
             unpriced_tag.as_deref().map(|txt| (txt, w::BadgeTone::Warn)),
         ),
     ];
-    // Six cards in a 4-column reflow leave two holes in the second row at the
-    // default window width; 3+3 fills both rows (same as the Speed page).
     blocks.push(reflow_grid(theme, kpis, cols.min(3)));
 
-    // ---- control strip: dimension, search, merge switch, match summary.
-    let total = match args.dim {
-        HistoryDim::Models => vm.models.len(),
-        HistoryDim::Apps => vm.apps.len(),
-        HistoryDim::Cross => vm.cross.len(),
-    };
-    let mut shown = filter_rows(rows_of(args.dim, vm), args.query);
-    sort_rows(&mut shown, args.dim, args.sort);
+    // ---- memoized rows, pagination and selection resolution.
+    let total = args.cache.total();
+    let shown = &args.cache.rows;
     let matched = shown.len();
-    // A card grid cannot virtualize here, so the page turns whole rows of cards
-    // instead of rendering a whole dimension at once.
-    let per_page = page_size(theme.gap, args.width);
+    let card_col_count = card_cols_for(theme, theme.gap, args.width);
+    let per_page = card_col_count.max(1) * CARD_ROWS;
     let pages = matched.div_ceil(per_page).max(1);
     let page = args.page.min(pages - 1);
     let start = page * per_page;
     let end = (start + per_page).min(matched);
+
     // The selection resolves against the whole dimension, not the filtered
     // list: a keystroke that hides the row must not throw the detail card away.
     let selected = args
@@ -1424,16 +2105,14 @@ pub fn history_page(
             HistoryDim::Cross => vm.cross.iter().any(|r| cross_matches(r, key)),
         })
         .map(str::to_string);
-    // … but the card then has to admit the row is nowhere on screen.
     let selected_hidden = selected
         .as_deref()
         .is_some_and(|key| !shown[start..end].iter().any(|r| r.key == key));
 
+    // ---- control strip: balanced two-row toolbar + clean status line.
     let current_dim = args.dim;
     let dims = SelectorBar::new()
         .on_selected_text_changed(ctx.callback(move |v: Option<Rc<str>>| {
-            // An unknown / cleared label keeps the current dimension rather
-            // than teleporting the user somewhere else.
             Msg::HistoryDim(
                 HistoryDim::ALL
                     .into_iter()
@@ -1454,11 +2133,36 @@ pub fn history_page(
                 })
                 .collect::<Vec<_>>(),
         );
-    let search: View = TextBox::new()
+    let search_box: View = TextBox::new()
         .text(args.query)
         .placeholder_text(t!("搜索模型或来源名"))
         .on_text_changed(ctx.callback(|v: Rc<str>| Msg::HistoryQuery(v.to_string())))
         .into();
+    let search: View = if args.query.is_empty() {
+        search_box
+    } else {
+        Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto])
+            .column_spacing(6.0)
+            .keyed_children([
+                KeyedView::new("input", cell(0, search_box)),
+                KeyedView::new(
+                    "clear",
+                    Border::new()
+                        .grid_column(1)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .content(
+                            Button::new()
+                                .min_width(32.0)
+                                .min_height(32.0)
+                                .automation_name(t!("清空搜索"))
+                                .on_click(ctx.callback(|_| Msg::HistoryQuery(String::new())))
+                                .content(SymbolIcon::new().symbol(Symbol::Cancel)),
+                        ),
+                ),
+            ])
+            .into()
+    };
     let merge_group: View = StackPanel::new()
         .orientation(Orientation::Horizontal)
         .spacing(8.0)
@@ -1467,7 +2171,9 @@ pub fn history_page(
                 .text(t!("智能归并"))
                 .font_size(theme.body_size)
                 .vertical_alignment(VerticalAlignment::Center)
-                .into(),
+                .tooltip(t!(
+                    "把同一模型的不同渠道写法归并成一张卡，例如 4.1Flash 与 4.1flash。"
+                )),
             Border::new()
                 .vertical_alignment(VerticalAlignment::Center)
                 .automation_name(t!("智能归并"))
@@ -1481,22 +2187,19 @@ pub fn history_page(
         .into();
     let sort_items: Vec<KeyedView> = HistorySortKey::ALL
         .iter()
-        // Cross rows carry no timestamps, so "最后活跃日" would silently sort
-        // by cost — better to not offer it there at all.
         .filter(|k| !(args.dim == HistoryDim::Cross && **k == HistorySortKey::LastUsed))
         .map(|k| {
             KeyedView::new(
                 k.label(),
                 SelectorBarItem::new()
                     .text(tr(k.label()))
-                    .is_selected(args.sort.key == *k),
+                    .is_selected(effective_key(args.dim, args.sort.key) == *k),
             )
         })
         .collect();
-    let cur_key = args.sort.key;
+    let cur_key = effective_key(args.dim, args.sort.key);
     let sort_bar: View = SelectorBar::new()
         .on_selected_text_changed(ctx.callback(move |v: Option<Rc<str>>| {
-            // An unknown / cleared label keeps the current key.
             let v = v.map(|v| v.to_string()).unwrap_or_default();
             let key = HistorySortKey::ALL
                 .into_iter()
@@ -1506,28 +2209,42 @@ pub fn history_page(
         }))
         .keyed_items(sort_items)
         .into();
-    // Re-picking the current chip does not fire SelectionChanged, so the
-    // direction button is the flip affordance — hence its size and name.
+    let sort_tip = if args.sort.desc {
+        t!("当前降序，点击改为升序").to_string()
+    } else {
+        t!("当前升序，点击改为降序").to_string()
+    };
     let sort_group: View = StackPanel::new()
         .orientation(Orientation::Horizontal)
         .spacing(8.0)
+        .vertical_alignment(VerticalAlignment::Center)
         .children([
-            sort_bar,
-            Button::new()
-                .min_width(36.0)
-                .min_height(36.0)
-                .horizontal_alignment(HorizontalAlignment::Center)
+            TextBlock::new()
+                .text(t!("排序"))
+                .font_size(theme.label_size)
+                .foreground(theme.subtle)
                 .vertical_alignment(VerticalAlignment::Center)
-                .automation_name(if args.sort.desc {
-                    t!("当前降序，点击改为升序").to_string()
-                } else {
-                    t!("当前升序，点击改为降序").to_string()
-                })
-                .on_click(ctx.callback(move |_| Msg::HistorySort(cur_key)))
+                .into(),
+            Border::new()
+                .vertical_alignment(VerticalAlignment::Center)
+                .content(sort_bar)
+                .into(),
+            Border::new()
+                .vertical_alignment(VerticalAlignment::Center)
                 .content(
-                    TextBlock::new()
-                        .text(if args.sort.desc { "▾" } else { "▴" })
-                        .font_size(theme.body_size),
+                    Button::new()
+                        .min_width(34.0)
+                        .min_height(32.0)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .automation_name(sort_tip.clone())
+                        .on_click(ctx.callback(move |_| Msg::HistorySort(cur_key)))
+                        .content(
+                            TextBlock::new()
+                                .text(if args.sort.desc { "▾" } else { "▴" })
+                                .font_size(theme.body_size),
+                        )
+                        .tooltip(sort_tip),
                 )
                 .into(),
         ])
@@ -1536,101 +2253,138 @@ pub fn history_page(
         .text(tf!("匹配 {} / {}", matched, total))
         .font_size(theme.label_size)
         .foreground(theme.subtle)
-        .text_wrapping(TextWrapping::Wrap)
         .horizontal_alignment(HorizontalAlignment::Right)
         .vertical_alignment(VerticalAlignment::Center)
         .into();
-    // Two rows: the sort group used to sit in the first one and pushed the
-    // merge switch and the match summary out of a narrow window.
-    let controls: View = vstack(
-        8.0,
-        vec![
-            Grid::new()
-                .columns([
-                    GridLength::Auto,
-                    GridLength::STAR,
-                    GridLength::Auto,
-                    GridLength::Auto,
-                ])
-                .column_spacing(16.0)
-                .children([
-                    Border::new()
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .content(dims)
-                        .into(),
-                    Border::new()
-                        .grid_column(1)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .content(search)
-                        .into(),
-                    Border::new()
-                        .grid_column(2)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .content(merge_group)
-                        .into(),
-                    Border::new()
-                        .grid_column(3)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .content(summary)
-                        .into(),
-                ])
+
+    let narrow_ctrl = args.width > 0.0 && args.width < 740.0;
+    let row1: View = if narrow_ctrl {
+        vstack(
+            8.0,
+            vec![
+                Grid::new()
+                    .columns([GridLength::STAR, GridLength::Auto])
+                    .column_spacing(12.0)
+                    .children([
+                        Border::new()
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .content(dims)
+                            .into(),
+                        Border::new()
+                            .grid_column(1)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .content(merge_group)
+                            .into(),
+                    ])
+                    .into(),
+                search,
+            ],
+        )
+    } else {
+        Grid::new()
+            .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+            .column_spacing(16.0)
+            .children([
+                Border::new()
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .content(dims)
+                    .into(),
+                Border::new()
+                    .grid_column(1)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .content(search)
+                    .into(),
+                Border::new()
+                    .grid_column(2)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .content(merge_group)
+                    .into(),
+            ])
+            .into()
+    };
+    let row2: View = Grid::new()
+        .columns([GridLength::STAR, GridLength::Auto])
+        .column_spacing(12.0)
+        .children([
+            Border::new()
+                .vertical_alignment(VerticalAlignment::Center)
+                .content(sort_group)
                 .into(),
-            sort_group,
-        ],
-    );
-    let mut notes: Vec<View> = vec![
-        subtle_text(theme, merge_note(merge, vm.merge_on)),
-        subtle_text(
-            theme,
-            t!("把同一模型的不同渠道写法归并成一张卡，例如 4.1Flash 与 4.1flash。").to_string(),
-        ),
+            Border::new()
+                .grid_column(1)
+                .vertical_alignment(VerticalAlignment::Center)
+                .content(summary)
+                .into(),
+        ])
+        .into();
+
+    let mut status_lines: Vec<View> = vec![
+        hairline(theme),
+        Grid::new()
+            .columns([GridLength::Auto, GridLength::STAR])
+            .column_spacing(12.0)
+            .children([
+                Border::new()
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .content(subtle_text(theme, merge_note(merge, vm.merge_on)))
+                    .into(),
+                Border::new()
+                    .grid_column(1)
+                    .horizontal_alignment(HorizontalAlignment::Right)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .content(
+                        TextBlock::new()
+                            .text(t!(
+                                "把同一模型的不同渠道写法归并成一张卡，例如 4.1Flash 与 4.1flash。"
+                            ))
+                            .font_size(theme.label_size)
+                            .foreground(theme.subtle)
+                            .text_trimming(TextTrimming::CharacterEllipsis)
+                            .tooltip(t!(
+                                "把同一模型的不同渠道写法归并成一张卡，例如 4.1Flash 与 4.1flash。"
+                            )),
+                    )
+                    .into(),
+            ])
+            .into(),
     ];
     if let Some(blocked) = blocked_note(merge, vm.merge_on) {
-        // A state signal, so it earns the warn tone instead of the grey note.
-        notes.insert(1, warn_text(theme, blocked));
+        status_lines.push(warn_text(theme, blocked));
     }
     blocks.push(w::card(
         theme,
-        vstack(8.0, [controls].into_iter().chain(notes).collect()),
+        vstack(8.0, [row1, row2].into_iter().chain(status_lines).collect()),
     ));
 
-    // ---- card deck: ruler + whole rows of cards + the pager.
+    // ---- card deck: zero-height overlaid ruler + GPU-spring wrapped grid + symmetric pager.
     let ruler = history_ruler(ctx, args.ruler);
     let sender = ctx.sender();
-    let body: View = if shown.is_empty() {
-        vstack(
-            0.0,
-            vec![
-                ruler,
-                w::empty_state(
-                    theme,
-                    if total == 0 {
-                        "这段时间没有事件"
-                    } else {
-                        "没有匹配的卡片"
-                    },
-                ),
-            ],
+    let deck_inner: View = if shown.is_empty() {
+        w::empty_state(
+            theme,
+            if total == 0 {
+                "这段时间没有事件"
+            } else {
+                "没有匹配的卡片"
+            },
         )
     } else {
         let cards: Vec<(String, View)> = shown[start..end]
             .iter()
             .map(|r| {
                 let selected_row = selected.as_deref() == Some(r.key.as_str());
+                let hovered_row = args.hovered == Some(r.key.as_str());
                 let view = if r.variants > 1 {
-                    // Only the page's rows resolve their spellings — cloning
-                    // them for the whole dimension cost ~1000 allocations per
-                    // rebuild.
                     let variants: &[HistoryVariant] = match args.dim {
                         HistoryDim::Models => vm
                             .models
-                            .iter()
-                            .find(|m| m.key == r.key)
+                            .get(r.vm_index)
+                            .filter(|m| m.key == r.key)
                             .map_or(&[], |m| m.variants.as_slice()),
                         HistoryDim::Apps => vm
                             .apps
-                            .iter()
-                            .find(|a| a.key == r.key)
+                            .get(r.vm_index)
+                            .filter(|a| a.key == r.key)
                             .map_or(&[], |a| a.variants.as_slice()),
                         HistoryDim::Cross => &[],
                     };
@@ -1640,76 +2394,109 @@ pub fn history_page(
                         variants,
                         args.sort,
                         selected_row,
+                        hovered_row,
                         args.expanded == Some(r.key.as_str()),
+                        animate,
                         &sender,
                     )
                 } else {
-                    card_view(theme, r, args.sort, selected_row, &sender, true, true)
+                    single_card_view(
+                        theme,
+                        r,
+                        args.sort,
+                        selected_row,
+                        hovered_row,
+                        animate,
+                        &sender,
+                    )
                 };
                 (r.key.clone(), view)
             })
             .collect();
-        vstack(
-            12.0,
-            vec![
-                // The deck scrolls inside a viewport so the detail card stays
-                // reachable instead of landing ~900 DIP below the fold.
-                ScrollViewer::new()
-                    .max_height(CARD_VIEWPORT)
-                    .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-                    .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-                    .content(vstack(
-                        12.0,
-                        vec![
-                            ruler,
-                            card_grid(theme, cards, card_cols(theme.gap, args.width)),
-                        ],
-                    ))
-                    .into(),
-                pager(theme, page, pages, matched, ctx),
-            ],
-        )
+        card_grid(theme, cards, card_col_count)
     };
-    blocks.push(w::card(theme, body));
+    // Dedicated 1-child Border keeps the LayerHost Grid's XAML rest offset at
+    // (0, 0) so both Offset.X and Offset.Y spring animations land seamlessly.
+    let animated_deck: View = Border::new()
+        .content(
+            Grid::new()
+                .element_ref(&args.deck_host.r)
+                .keyed_children([KeyedView::new("deck-content", deck_inner)]),
+        )
+        .into();
+    let deck_body: View = if shown.is_empty() {
+        Grid::new()
+            .keyed_children([
+                KeyedView::new("ruler", ruler),
+                KeyedView::new("deck", animated_deck),
+            ])
+            .into()
+    } else {
+        Grid::new()
+            .keyed_children([
+                KeyedView::new("ruler", ruler),
+                KeyedView::new(
+                    "deck",
+                    vstack(
+                        12.0,
+                        vec![animated_deck, pager(theme, page, pages, matched, ctx)],
+                    ),
+                ),
+            ])
+            .into()
+    };
+    blocks.push(w::card(theme, deck_body));
 
-    // ---- detail card (or the one-line hint that points at the table).
-    let picked = selected.as_deref().and_then(|key| match args.dim {
-        HistoryDim::Models => vm.models.iter().find(|r| r.key == key).map(|r| (r, false)),
-        HistoryDim::Apps => vm.apps.iter().find(|r| r.key == key).map(|r| (r, true)),
-        HistoryDim::Cross => None,
-    });
-    match picked {
-        Some((row, is_app)) => {
-            blocks.push(detail_card(
-                theme,
-                vm,
-                row,
-                is_app,
-                args,
-                cols,
-                selected_hidden,
-                ctx,
-            ));
-        }
-        None if args.dim == HistoryDim::Cross && selected.is_some() => {
-            // A cross row has no single-dimension detail to expand.
-            blocks.push(w::card(
+    // ---- detail card (persistent compositor host wrapper so first click also animates).
+    let detail_inner: View = match args.dim {
+        HistoryDim::Models => match selected
+            .as_deref()
+            .and_then(|key| vm.models.iter().find(|r| r.key == key))
+        {
+            Some(row) => detail_card(theme, vm, row, false, args, cols, selected_hidden, ctx),
+            None => w::card(
                 theme,
                 subtle_text(
                     theme,
-                    t!("模型×来源 没有可展开的详情；切到「模型」或「来源」查看写法与趋势。")
-                        .to_string(),
+                    t!("点选一张卡查看写法变体、构成分布与每日趋势").to_string(),
                 ),
-            ));
-        }
-        None => blocks.push(w::card(
-            theme,
-            subtle_text(
-                theme,
-                t!("点选一张卡查看写法变体、构成分布与每日趋势").to_string(),
             ),
-        )),
-    }
+        },
+        HistoryDim::Apps => match selected
+            .as_deref()
+            .and_then(|key| vm.apps.iter().find(|r| r.key == key))
+        {
+            Some(row) => detail_card(theme, vm, row, true, args, cols, selected_hidden, ctx),
+            None => w::card(
+                theme,
+                subtle_text(
+                    theme,
+                    t!("点选一张卡查看写法变体、构成分布与每日趋势").to_string(),
+                ),
+            ),
+        },
+        HistoryDim::Cross => match selected
+            .as_deref()
+            .and_then(|key| vm.cross.iter().find(|r| cross_matches(r, key)))
+        {
+            Some(row) => cross_detail_card(theme, vm, row, args, selected_hidden, ctx),
+            None => w::card(
+                theme,
+                subtle_text(
+                    theme,
+                    t!("点选一张卡查看写法变体、构成分布与每日趋势").to_string(),
+                ),
+            ),
+        },
+    };
+    let animated_detail: View = Border::new()
+        .content(
+            Grid::new()
+                .element_ref(&args.detail_host.r)
+                .keyed_children([KeyedView::new("detail-content", detail_inner)]),
+        )
+        .into();
+    blocks.push(animated_detail);
     blocks
 }
 
@@ -1721,8 +2508,10 @@ mod tests {
         Row {
             key: name.to_string(),
             name: name.to_string(),
+            name_lower: name.to_lowercase(),
             sub: None,
             aliases: Vec::new(),
+            vm_index: 0,
             variants: 1,
             unpriced: 0,
             events,
@@ -1830,9 +2619,6 @@ mod tests {
 
     #[test]
     fn badges_and_labels_read_the_merge_state() {
-        // The badge strings go through `t!`/`tf!`, so assert on structure
-        // rather than wording — the render locale is a process-wide atomic
-        // that the i18n test flips while this one runs.
         assert_eq!(variant_badge(1), None);
         assert!(variant_badge(3).is_some_and(|b| b.contains('3')));
         assert_eq!(unpriced_badge(0), None);
@@ -1862,7 +2648,6 @@ mod tests {
             merged_variants: 4,
             blocked: 1,
         };
-        // Wording is localized, so assert on the figures the note must carry.
         let off = merge_note(&stats, false);
         let on = merge_note(&stats, true);
         assert_ne!(off, on);
@@ -1871,7 +2656,6 @@ mod tests {
             on.contains('3') && on.contains('9') && on.contains('6'),
             "{on}"
         );
-        // The blocked clause is its own line, and only while merging is on.
         assert_eq!(blocked_note(&stats, false), None);
         let blocked = blocked_note(&stats, true).expect("blocked clause");
         assert!(blocked.contains('1'), "{blocked}");
@@ -1883,7 +2667,6 @@ mod tests {
             blocked: 0,
         };
         assert_eq!(blocked_note(&clean, true), None);
-        // Nothing to merge and nothing blocked → no figures at all.
         assert!(
             !merge_note(&clean, false).contains(|c: char| c.is_ascii_digit()),
             "{}",
@@ -1896,10 +2679,8 @@ mod tests {
         let d = HistorySort::default();
         assert_eq!(d.key, HistorySortKey::Cost);
         assert!(d.desc);
-        // Same column → flip; a new column starts descending…
         assert!(!d.toggle(HistorySortKey::Cost).desc);
         assert!(d.toggle(HistorySortKey::Tokens).desc);
-        // … except the name, which reads A→Z first.
         let by_name = d.toggle(HistorySortKey::Name);
         assert_eq!(by_name.key, HistorySortKey::Name);
         assert!(!by_name.desc);
@@ -1909,14 +2690,10 @@ mod tests {
     #[test]
     fn cards_page_in_whole_rows_and_decks_stack() {
         let gap = 12.0;
-        // A column has to fit a deck cell (card + back-card step), not just the
-        // card, or the deck's right edge gets clipped. Not measured yet → the
-        // widest grid; narrower windows shed columns.
         assert_eq!(card_cols(gap, 0.0), 5);
         assert_eq!(card_cols(gap, 1130.0), 4);
         assert_eq!(card_cols(gap, 900.0), 3);
         assert_eq!(card_cols(gap, 200.0), 1);
-        // A page is always whole rows, so it never ends mid-row.
         for w in [0.0, 700.0, 1130.0, 1500.0] {
             let per = page_size(gap, w);
             assert_eq!(per % card_cols(gap, w).max(1), 0);
@@ -1926,8 +2703,6 @@ mod tests {
 
     #[test]
     fn sort_keys_round_trip_through_their_labels() {
-        // The SelectorBar maps the localized label back to the key, so the
-        // labels have to be unique and reversible.
         let mut labels: Vec<&str> = HistorySortKey::ALL.iter().map(|k| k.label()).collect();
         labels.sort_unstable();
         labels.dedup();
@@ -1939,6 +2714,71 @@ mod tests {
                     .find(|x| x.label() == k.label()),
                 Some(k)
             );
+        }
+    }
+
+    #[test]
+    fn cache_rebuilds_resorts_and_locates_pages() {
+        let mut cache = HistoryCache {
+            total: 5,
+            rows: vec![
+                row("a", 10, 100, 5.0, Some(10)),
+                row("b", 20, 200, 4.0, Some(20)),
+                row("c", 30, 300, 3.0, Some(30)),
+                row("d", 40, 400, 2.0, Some(40)),
+                row("e", 50, 500, 1.0, Some(50)),
+            ],
+            trend_key: None,
+            trend_buckets: Vec::new(),
+        };
+        assert_eq!(cache.page_of("a", 2), Some(0));
+        assert_eq!(cache.page_of("c", 2), Some(1));
+        assert_eq!(cache.page_of("e", 2), Some(2));
+        assert_eq!(cache.page_of("missing", 2), None);
+        cache.resort(
+            HistoryDim::Models,
+            HistorySort {
+                key: HistorySortKey::Events,
+                desc: true,
+            },
+        );
+        assert_eq!(names(&cache.rows), ["e", "d", "c", "b", "a"]);
+        assert_eq!(cache.page_of("e", 2), Some(0));
+    }
+
+    #[test]
+    fn card_chrome_keeps_border_plus_padding_constant() {
+        let theme = Theme::resolve(&crate::theme::ThemeConfig::default(), false);
+        let (_, b_rest, p_rest) = card_chrome(&theme, false, false);
+        let (_, b_hov, p_hov) = card_chrome(&theme, false, true);
+        let (_, b_sel, p_sel) = card_chrome(&theme, true, false);
+        let total = |b: Thickness, p: Thickness| (b.left + p.left).round();
+        assert_eq!(total(b_rest, p_rest), total(b_hov, p_hov));
+        assert_eq!(total(b_rest, p_rest), total(b_sel, p_sel));
+    }
+
+    #[test]
+    fn card_dims_scale_smoothly_with_font_size() {
+        let base = Theme::resolve(&crate::theme::ThemeConfig::default(), false);
+        let big_cfg = crate::theme::ThemeConfig {
+            body_size: Some(15.0),
+            ..Default::default()
+        };
+        let big = Theme::resolve(&big_cfg, false);
+        let (bw, bh) = card_dims(&base);
+        let (lw, lh) = card_dims(&big);
+        assert_eq!((bw, bh), (CARD_W, CARD_H));
+        assert!(lw > bw && lh > bh);
+        assert!(card_cols_for(&big, 12.0, 1130.0) <= card_cols_for(&base, 12.0, 1130.0));
+
+        // Opaque card fills must stay fully opaque (alpha 255) in both light and dark modes
+        // so stacked back cards never bleed through front/fanned faces.
+        for light in [false, true] {
+            let t = Theme::resolve(&crate::theme::ThemeConfig::default(), light);
+            assert!(matches!(
+                opaque_card_brush(&t, 2),
+                Brush::Solid(c) if c.a == 255
+            ));
         }
     }
 }

@@ -190,15 +190,14 @@ impl Cube {
         Ok(cube)
     }
 
-    /// A copy with only the given local days recomputed — what an ingestion
-    /// pass that touched those days needs. Falls back to a full build when
-    /// the timezone offset changed or too many days are dirty.
-    pub fn refreshed(&self, store: &Store, days: &BTreeSet<i64>) -> Result<Self> {
+    /// The exact set of local days [`Cube::refreshed`] will re-scan for `days`,
+    /// or `None` when a refresh must fall back to a full [`Cube::build`] (the
+    /// system UTC offset changed or too many days are dirty).
+    pub fn incremental_dirty_days(&self, days: &BTreeSet<i64>) -> Option<BTreeSet<i64>> {
         let off_ms = current_offset_ms();
         if off_ms != self.off_ms || days.len() > MAX_INCREMENTAL_DAYS {
-            return Self::build(store);
+            return None;
         }
-        let mut next = self.clone();
         // Today's hours (and yesterday/today's groups) are always recomputed:
         // writers this process doesn't hear about (the OTLP receiver) only
         // ever add recent events.
@@ -206,6 +205,18 @@ impl Cube {
         let mut dirty: BTreeSet<i64> = days.clone();
         dirty.insert(i64::from(now_day));
         dirty.insert(i64::from(now_day) - 1);
+        Some(dirty)
+    }
+
+    /// A copy with only the given local days recomputed — what an ingestion
+    /// pass that touched those days needs. Falls back to a full build when
+    /// the timezone offset changed or too many days are dirty.
+    pub fn refreshed(&self, store: &Store, days: &BTreeSet<i64>) -> Result<Self> {
+        let Some(dirty) = self.incremental_dirty_days(days) else {
+            return Self::build(store);
+        };
+        let off_ms = self.off_ms;
+        let mut next = self.clone();
         next.groups
             .retain(|g| g.device != LOCAL || g.day == NO_DAY || !dirty.contains(&i64::from(g.day)));
         let raws = query_groups(store, off_ms, Some(&dirty))?;
@@ -1037,11 +1048,9 @@ impl Cube {
     }
 
     /// The fixed local UTC offset (ms) this cube's day frame was built with.
-    /// Test-only accessor: the history SQL fallback deliberately reads
-    /// [`current_offset_ms`] instead, because a stale cube frame is precisely
-    /// when it runs.
-    #[cfg(test)]
-    pub(crate) fn offset_ms(&self) -> i64 {
+    /// Note: the history SQL fallback deliberately reads [`current_offset_ms`]
+    /// instead, because a stale cube frame is precisely when it runs.
+    pub fn offset_ms(&self) -> i64 {
         self.off_ms
     }
 
@@ -1319,37 +1328,43 @@ pub(crate) fn civil_date(days: i64) -> String {
     format!("{:04}-{:02}-{:02}", y + i64::from(m <= 2), m, d)
 }
 
+/// Coalesce local day indices (in `off_ms` frame) into contiguous `[from, to)`
+/// timestamp predicates that use `idx_events_time`.
+pub(crate) fn days_where_clause(set: &BTreeSet<i64>, off_ms: i64) -> (String, Vec<i64>) {
+    if set.is_empty() {
+        return ("WHERE 1 = 0".to_string(), Vec::new());
+    }
+    let mut ranges: Vec<(i64, i64)> = Vec::new();
+    for &d in set {
+        let (a, b) = (d * DAY_MS - off_ms, (d + 1) * DAY_MS - off_ms);
+        match ranges.last_mut() {
+            Some(last) if last.1 == a => last.1 = b,
+            _ => ranges.push((a, b)),
+        }
+    }
+    let mut params: Vec<i64> = Vec::with_capacity(ranges.len() * 2);
+    let conds: Vec<String> = ranges
+        .iter()
+        .map(|&(a, b)| {
+            params.push(a);
+            params.push(b);
+            format!(
+                "(ts_start >= ?{} AND ts_start < ?{})",
+                params.len() - 1,
+                params.len()
+            )
+        })
+        .collect();
+    (format!("WHERE {}", conds.join(" OR ")), params)
+}
+
 /// The one scan: group the events by (local day, tool, model). `days`
 /// restricts it to those local days (index frame of `off_ms`); `None` = all
 /// rows including the timestamp-less ones.
 fn query_groups(store: &Store, off_ms: i64, days: Option<&BTreeSet<i64>>) -> Result<Vec<Raw>> {
     let (filter, params) = match days {
         None => (String::new(), Vec::new()),
-        Some(set) => {
-            // Coalesce consecutive days into [from, to) ts ranges.
-            let mut ranges: Vec<(i64, i64)> = Vec::new();
-            for &d in set {
-                let (a, b) = (d * DAY_MS - off_ms, (d + 1) * DAY_MS - off_ms);
-                match ranges.last_mut() {
-                    Some(last) if last.1 == a => last.1 = b,
-                    _ => ranges.push((a, b)),
-                }
-            }
-            let mut params: Vec<i64> = Vec::new();
-            let conds: Vec<String> = ranges
-                .iter()
-                .map(|&(a, b)| {
-                    params.push(a);
-                    params.push(b);
-                    format!(
-                        "(ts_start >= ?{} AND ts_start < ?{})",
-                        params.len() - 1,
-                        params.len()
-                    )
-                })
-                .collect();
-            (format!("WHERE {}", conds.join(" OR ")), params)
-        }
+        Some(set) => days_where_clause(set, off_ms),
     };
     let speed = crate::store::speed_exprs();
     let unpriced = crate::history::UNPRICED_SUM;

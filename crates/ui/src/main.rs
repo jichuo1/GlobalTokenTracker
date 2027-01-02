@@ -79,6 +79,10 @@ pub struct Snapshot {
     /// Every raw model spelling in the ledger with its pricing key — the
     /// identity table `history` merges against (shared, never copied).
     pub identities: Arc<Vec<globaltokentracker_core::history::ModelIdentity>>,
+    /// Pre-built smart-merge topology derived from `identities` — reused across
+    /// every range / filter / merge-switch re-fold without rebuilding maps on
+    /// the UI thread.
+    pub merge_map: Arc<globaltokentracker_core::history::MergeMap>,
     /// In-memory aggregates behind `vm` — range / tool / model changes are
     /// re-folded from it (microseconds) instead of re-querying the ledger.
     /// Shared: a refresh clones the `Arc`, never the groups.
@@ -185,14 +189,23 @@ pub struct Shell {
     history_ruler: ElementRef<SwapChainPanel>,
     /// History detail card: daily-trend hover state + repaint handle.
     history_trend: widgets::TrendHandle,
-    /// History card deck: current page (0-based) and the row whose spelling
-    /// stack is fanned open.
+    /// History card deck: current page (0-based), open spelling stack, hovered
+    /// card, memoized rows/trend cache, and GPU spring hosts/motion triggers.
     history_page: usize,
     history_expanded: Option<String>,
+    history_hover: Option<String>,
+    history_cache: HistoryCache,
+    history_deck_host: LayerHost,
+    history_detail_host: LayerHost,
+    history_deck_motion: (u64, i8),
+    history_detail_motion: u64,
     page: Page,
     scanning: bool,
     /// A filesystem event arrived while a scan was running — rescan when it ends.
     pending_rescan: bool,
+    /// A fast view reload (e.g. cube declined on a sub-day window) was requested
+    /// while a load was already in flight — run once the active load completes.
+    pending_reload: bool,
     /// Subset of adapters queued for `pending_rescan` (`None` = full scan).
     pending_sources: Option<Vec<&'static str>>,
     /// Persistent recursive file watcher shared across `WatchFired` cycles.
@@ -428,6 +441,15 @@ pub enum Msg {
     HistoryDeck(String),
     /// History page: the card pager moved.
     HistoryPage(usize),
+    /// History page: pointer entered a card (tactile hover lift).
+    HistoryHoverEnter(String),
+    /// History page: pointer left a card (key-checked to prevent hover race).
+    HistoryHoverExit(String),
+    /// History page: jump from a Cross detail card into a model or source view.
+    HistoryJumpTo {
+        dim: HistoryDim,
+        key: String,
+    },
     /// Prices page: the search box text changed.
     PriceQuery(String),
     /// Prices page: "only models the sources disagree on" toggled.
@@ -661,10 +683,12 @@ struct LoadReq {
     /// Aggregates from the previous load (`None` → build from scratch: first
     /// load, manual refresh, repricing).
     prev_cube: Option<Arc<Cube>>,
-    /// Model identity table from the previous load. Range-independent, so a
-    /// pure view reload (no disk scan) reuses it instead of re-reading half a
-    /// million ledger rows.
+    /// Model identity table from the previous load. Range-independent, so an
+    /// unchanged incremental scan or pure view reload reuses it instead of
+    /// re-reading half a million ledger rows.
     prev_identities: Option<Arc<Vec<globaltokentracker_core::history::ModelIdentity>>>,
+    /// Pre-built merge topology matching `prev_identities`.
+    prev_merge_map: Option<Arc<globaltokentracker_core::history::MergeMap>>,
     filter_gen: u64,
     /// Run the file scan first. Off for the startup load: the ledger already
     /// holds everything from the last session, so show it now and scan after.
@@ -689,18 +713,13 @@ fn load_all(req: LoadReq) -> Result<LoadOutcome, String> {
         force_views,
         prev_cube,
         prev_identities,
+        prev_merge_map,
         filter_gen,
         scan,
         sources,
         tray_only,
         extra_days,
     } = req;
-    // The identity table may only be reused while nothing could have entered
-    // the ledger behind this pass: no scan, the cube carried over, and no
-    // extra dirty days from writers this process never heard about (a new
-    // spelling in the cube but missing from the table would silently stay
-    // unmerged).
-    let identities_reusable = !scan && prev_cube.is_some() && extra_days.is_empty();
     let store = Store::open(&db_path()).map_err(|e| e.to_string())?;
     let (store, report, scan_ms) = if scan {
         let engine = Engine::new(store).map_err(|e| e.to_string())?;
@@ -757,13 +776,16 @@ fn load_all(req: LoadReq) -> Result<LoadOutcome, String> {
     // today/yesterday, for writers we don't hear about); anything the scan
     // can't vouch for → one full pass (~70ms on a 63k-event ledger).
     let t_cube = std::time::Instant::now();
+    let mut dirty_days_for_id: Option<std::collections::BTreeSet<i64>> = None;
     let cube = match (&prev_cube, &report) {
         (Some(c), Ok(r)) if !r.rollup_full => {
             if extra_days.is_empty() {
+                dirty_days_for_id = c.incremental_dirty_days(&r.rollup_days);
                 c.refreshed(&store, &r.rollup_days)
             } else {
                 let mut days = r.rollup_days.clone();
                 days.extend(extra_days);
+                dirty_days_for_id = c.incremental_dirty_days(&days);
                 c.refreshed(&store, &days)
             }
         }
@@ -795,37 +817,45 @@ fn load_all(req: LoadReq) -> Result<LoadOutcome, String> {
         .events_page(DETAIL_PAGE_SIZE, 0, apps.as_deref(), models.as_deref())
         .map_err(|e| e.to_string())?;
     let total = cube.event_count(apps.as_deref(), models.as_deref());
-    // History: the identity table (every raw spelling + its pricing key) is
-    // range-independent, so it is read once per load and shared; the rows
-    // themselves fold out of the cube like `vm`. A pure view reload (no disk
-    // scan, cube carried over, no hidden-window dirty days) reuses the
-    // previous table outright — see `identities_reusable`.
-    let identities = match prev_identities {
-        Some(prev) if identities_reusable => {
-            // A refreshed cube re-reads today / yesterday even without a scan,
-            // so a spelling this process never scanned can already be in the
-            // cube while the table still describes the previous one — those
-            // rows would fall back to "unmerged, no pricing key" until the
-            // next scan. Peer-only spellings are meant to miss the table, so
-            // coverage is checked against this device's models alone.
+    // History: the identity table and its pre-built `MergeMap` are
+    // range-independent. On an incremental cube refresh we probe only the
+    // dirty days via `idx_events_time` (~1 ms) instead of scanning half a
+    // million rows (~530 ms): when every local model and every dirty-day
+    // `(name, pricing)` pair is already covered, both `identities` and
+    // `merge_map` are reused outright.
+    let (identities, merge_map) = match (prev_identities, dirty_days_for_id) {
+        (Some(prev), Some(dirty)) => {
             let known: std::collections::HashSet<&str> =
                 prev.iter().map(|i| i.name.as_str()).collect();
-            if cube
+            let local_covered = cube
                 .local_model_names()
                 .iter()
-                .all(|m| known.contains(m.as_str()))
-            {
-                prev
+                .all(|m| known.contains(m.as_str()));
+            let days_covered = local_covered
+                && store
+                    .identities_cover_days(&prev, &dirty, cube.offset_ms())
+                    .unwrap_or(false);
+            if days_covered {
+                let map = prev_merge_map.unwrap_or_else(|| {
+                    Arc::new(globaltokentracker_core::history::MergeMap::build(&prev))
+                });
+                (prev, map)
             } else {
-                Arc::new(store.model_identities().map_err(|e| e.to_string())?)
+                let ids = Arc::new(store.model_identities().map_err(|e| e.to_string())?);
+                let map = Arc::new(globaltokentracker_core::history::MergeMap::build(&ids));
+                (ids, map)
             }
         }
-        _ => Arc::new(store.model_identities().map_err(|e| e.to_string())?),
+        _ => {
+            let ids = Arc::new(store.model_identities().map_err(|e| e.to_string())?);
+            let map = Arc::new(globaltokentracker_core::history::MergeMap::build(&ids));
+            (ids, map)
+        }
     };
     let history = store
-        .history_from_cube_for(
+        .history_from_cube_with_map(
             &cube,
-            identities.as_slice(),
+            &merge_map,
             range,
             apps.as_deref(),
             models.as_deref(),
@@ -839,6 +869,7 @@ fn load_all(req: LoadReq) -> Result<LoadOutcome, String> {
         vm,
         history,
         identities,
+        merge_map,
         cube,
         filter_gen,
         detail: DetailBundle {
@@ -1045,6 +1076,7 @@ impl Component for Shell {
                 force_views: true,
                 prev_cube: None,
                 prev_identities: None,
+                prev_merge_map: None,
                 filter_gen: 0,
                 scan: false,
                 sources: None,
@@ -1140,10 +1172,17 @@ impl Component for Shell {
             history_trend: widgets::TrendHandle::default(),
             history_page: 0,
             history_expanded: None,
+            history_hover: None,
+            history_cache: HistoryCache::default(),
+            history_deck_host: LayerHost::default(),
+            history_detail_host: LayerHost::default(),
+            history_deck_motion: (0, 0),
+            history_detail_motion: 0,
             canvas_ready: usize::MAX,
             page,
             scanning: true,
             pending_rescan: false,
+            pending_reload: false,
             pending_sources: None,
             watcher,
             window_hidden: false,
@@ -1265,9 +1304,9 @@ impl Component for Shell {
                             );
                             // Same re-aim for the history rows (their range /
                             // merge flag may also have moved on since).
-                            let history_applied = sn.history.apply_cube_for(
+                            let history_applied = sn.history.apply_cube_with_map(
                                 &sn.cube,
-                                sn.identities.as_slice(),
+                                &sn.merge_map,
                                 range,
                                 apps.as_deref(),
                                 models.as_deref(),
@@ -1280,6 +1319,7 @@ impl Component for Shell {
                             sn.filter_gen = gen_now;
                             cube_refused = !(vm_applied && history_applied);
                         }
+                        self.rebuild_history_cache();
                         self.prune_filters();
                         if detail_stale && !self.window_hidden {
                             self.load_detail_page(0, context);
@@ -1395,14 +1435,12 @@ impl Component for Shell {
                         arm_refresh(context, self.refresh_gen, self.config.refresh_secs);
                     }
                 }
-                // The in-memory re-aim above was refused: the table would keep
-                // the fold / window the user just switched away from, so take
-                // the SQL path once. Its LoadReq carries the current
-                // `smart_merge`, so the landed snapshot matches every re-aim
-                // condition and cannot fall back into this branch again.
-                if cube_refused && !self.scanning {
+                // The in-memory re-aim above was refused or a reload was
+                // queued while this load was running: take the SQL path once
+                // without racing an active scan.
+                let need_reload = std::mem::take(&mut self.pending_reload) || cube_refused;
+                if need_reload && !self.scanning {
                     self.views_stale = true;
-                    self.scanning = false;
                     self.reload_views(context);
                 }
             }
@@ -1411,6 +1449,7 @@ impl Component for Shell {
                 self.scanning = false;
                 // The failed load may have owed the UI a forced rebuild.
                 self.views_stale = true;
+                self.pending_reload = false;
                 if self.pending_rescan {
                     self.pending_rescan = false;
                     let sources = self.pending_sources.take();
@@ -2157,7 +2196,14 @@ impl Component for Shell {
             // observer already dedupes, so landing here always rebuilds.
             Msg::SetOverviewCols(n) => self.overview_cols = n.clamp(1, pages::WIDTH_TIERS),
             Msg::SetTableWidth(w) => self.table_w = w,
-            Msg::SetHistoryWidth(w) => self.history_w = w,
+            Msg::SetHistoryWidth(w) => {
+                self.history_w = w;
+                let per = page_size_for(&self.theme, self.theme.gap, w);
+                let max_page = self.history_cache.len().div_ceil(per).saturating_sub(1);
+                if self.history_page > max_page {
+                    self.history_page = max_page;
+                }
+            }
             Msg::SetSmartMerge(on) => {
                 self.config.smart_merge = on;
                 self.config.save();
@@ -2166,6 +2212,7 @@ impl Component for Shell {
                 self.history_sel = None;
                 self.history_page = 0;
                 self.history_expanded = None;
+                self.history_hover = None;
                 self.history_trend.inv.invalidate();
                 // Nothing landed yet: the startup load is still in flight and
                 // `Msg::Loaded` re-aims at the flag this write saved, so a
@@ -2173,15 +2220,15 @@ impl Component for Shell {
                 if self.snap.is_none() {
                     return;
                 }
-                // Re-fold in place from the cube (no scan, no SQL); the flag is
-                // the only thing that moved.
+                // Re-fold in place from the cube using the pre-built MergeMap
+                // (no scan, no SQL, no topology rebuild).
                 let (apps, models) = (self.app_filter.clone(), self.model_filter.clone());
                 let devices = self.device_filter.clone();
                 let range = self.range;
                 let applied = self.snap.as_mut().is_some_and(|s| {
-                    s.history.apply_cube_for(
+                    s.history.apply_cube_with_map(
                         &s.cube,
-                        s.identities.as_slice(),
+                        &s.merge_map,
                         range,
                         apps.as_deref(),
                         models.as_deref(),
@@ -2189,47 +2236,111 @@ impl Component for Shell {
                         on,
                     )
                 });
-                if !applied {
-                    // The cube can't answer this window exactly: the SQL path,
-                    // in the background.
+                if applied {
+                    self.rebuild_history_cache();
+                    if self.page == Page::History {
+                        self.bump_deck_motion(0);
+                    }
+                } else {
+                    // The cube can't answer this window exactly: queue a SQL
+                    // view reload without clobbering an in-flight scan.
                     self.views_stale = true;
-                    self.scanning = false;
-                    self.reload_views(context);
+                    if self.scanning {
+                        self.pending_reload = true;
+                    } else {
+                        self.reload_views(context);
+                    }
                 }
             }
             Msg::HistoryDim(dim) => {
+                if self.history_dim == dim {
+                    return;
+                }
                 self.history_dim = dim;
                 // Keys are per-dimension — a selection made in one names
                 // nothing in another.
                 self.history_sel = None;
                 self.history_page = 0;
                 self.history_expanded = None;
+                self.history_hover = None;
+                self.rebuild_history_cache();
+                self.bump_deck_motion(0);
                 self.history_trend.inv.invalidate();
             }
             Msg::HistorySort(key) => {
                 self.history_sort = self.history_sort.toggle(key);
                 // A new order starts at the top of the deck.
                 self.history_page = 0;
+                self.history_hover = None;
+                self.history_cache
+                    .resort(self.history_dim, self.history_sort);
+                self.bump_deck_motion(0);
             }
             Msg::HistoryQuery(q) => {
+                if self.history_query == q {
+                    return;
+                }
                 self.history_query = q;
                 self.history_page = 0;
+                self.history_hover = None;
+                self.rebuild_history_cache();
             }
             Msg::HistorySelect(key) => {
+                let changed = self.history_sel != key;
                 self.history_sel = key;
-                // The detail card's daily trend now belongs to another row.
-                self.history_trend.inv.invalidate();
+                self.sync_history_trend();
+                if changed {
+                    self.bump_detail_motion();
+                    // The detail card's daily trend now belongs to another row.
+                    self.history_trend.inv.invalidate();
+                }
             }
             Msg::HistoryDeck(key) => {
+                let sel_changed = self.history_sel.as_deref() != Some(key.as_str());
                 self.history_sel = Some(key.clone());
                 self.history_expanded = if self.history_expanded.as_deref() == Some(key.as_str()) {
                     None
                 } else {
                     Some(key)
                 };
+                self.history_hover = None;
+                self.sync_history_trend();
+                if sel_changed {
+                    self.bump_detail_motion();
+                    self.history_trend.inv.invalidate();
+                }
+            }
+            Msg::HistoryPage(p) => {
+                if p != self.history_page {
+                    let dir = if p > self.history_page { 1 } else { -1 };
+                    self.history_page = p;
+                    self.history_hover = None;
+                    self.bump_deck_motion(dir);
+                }
+            }
+            Msg::HistoryHoverEnter(key) => {
+                if self.history_hover.as_deref() != Some(key.as_str()) {
+                    self.history_hover = Some(key);
+                }
+            }
+            Msg::HistoryHoverExit(key) => {
+                if self.history_hover.as_deref() == Some(key.as_str()) {
+                    self.history_hover = None;
+                }
+            }
+            Msg::HistoryJumpTo { dim, key } => {
+                self.history_dim = dim;
+                self.history_query.clear();
+                self.history_expanded = None;
+                self.history_hover = None;
+                self.history_sel = Some(key.clone());
+                self.rebuild_history_cache();
+                let per = page_size_for(&self.theme, self.theme.gap, self.history_w);
+                self.history_page = self.history_cache.page_of(&key, per).unwrap_or(0);
+                self.bump_deck_motion(0);
+                self.bump_detail_motion();
                 self.history_trend.inv.invalidate();
             }
-            Msg::HistoryPage(p) => self.history_page = p,
             Msg::PriceQuery(q) => {
                 self.price_query = q;
                 self.refresh_price_view();
@@ -2338,6 +2449,16 @@ impl Component for Shell {
                     // as a ghost on the old one).
                     Self::clear_trend(&self.trend);
                     Self::clear_trend(&self.history_trend);
+                    if prev == Page::History {
+                        self.history_hover = None;
+                    }
+                    if self.page == Page::History {
+                        self.history_hover = None;
+                        self.history_deck_motion = (0, 0);
+                        self.history_detail_motion = 0;
+                        self.history_deck_host.reset();
+                        self.history_detail_host.reset();
+                    }
                 }
                 // Sources/Prices tables: the prefetched copy renders at once
                 // (stale-while-revalidate); this light query only tops it up.
@@ -3105,12 +3226,18 @@ impl Shell {
                     sort: self.history_sort,
                     query: &self.history_query,
                     selected: self.history_sel.as_deref(),
+                    hovered: self.history_hover.as_deref(),
                     width: self.history_w,
                     ruler: &self.history_ruler,
                     trend: &self.history_trend,
                     trend_avg: self.config.trend_line,
                     page: self.history_page,
                     expanded: self.history_expanded.as_deref(),
+                    cache: &self.history_cache,
+                    deck_host: &self.history_deck_host,
+                    detail_host: &self.history_detail_host,
+                    deck_motion: self.history_deck_motion,
+                    detail_motion: self.history_detail_motion,
                 },
             ),
             Page::Quota => quota_page(snap, theme, &self.quota_collapsed, context),
@@ -3430,6 +3557,8 @@ impl Shell {
         // where the user left it).
         self.history_page = 0;
         self.history_expanded = None;
+        self.history_hover = None;
+        self.history_trend.inv.invalidate();
         self.config.range = r.key().to_string();
         if let Range::Custom { start_ms, end_ms } = r {
             self.config.range_start_ms = Some(start_ms);
@@ -3493,9 +3622,10 @@ impl Shell {
                 force_prices: false,
                 force_views,
                 prev_cube,
-                // A scan can ingest new spellings, so this one always re-reads
-                // the identity table; the field is filled for uniformity.
+                // Incremental refreshes probe dirty days to reuse these when
+                // no new spelling or pricing key entered the ledger.
                 prev_identities: self.snap.as_ref().map(|s| Arc::clone(&s.identities)),
+                prev_merge_map: self.snap.as_ref().map(|s| Arc::clone(&s.merge_map)),
                 filter_gen: self.filter_gen,
                 scan: true,
                 sources,
@@ -3536,6 +3666,7 @@ impl Shell {
                 prev_cube,
                 // No scan here, so the identity table cannot have moved.
                 prev_identities: self.snap.as_ref().map(|s| Arc::clone(&s.identities)),
+                prev_merge_map: self.snap.as_ref().map(|s| Arc::clone(&s.merge_map)),
                 filter_gen: self.filter_gen,
                 scan: false,
                 sources: None,
@@ -3571,12 +3702,12 @@ impl Shell {
                 models.as_deref(),
                 devices.as_deref(),
             );
-            // History folds out of the same cube under the same scope; a
-            // declined fold must take the same SQL fallback as `vm`.
+            // History folds out of the same cube under the same scope using the
+            // cached MergeMap; a declined fold takes the same SQL fallback.
             let ok = ok
-                && s.history.apply_cube_for(
+                && s.history.apply_cube_with_map(
                     &s.cube,
-                    s.identities.as_slice(),
+                    &s.merge_map,
                     range,
                     apps.as_deref(),
                     models.as_deref(),
@@ -3596,18 +3727,65 @@ impl Shell {
         );
         if applied {
             if filters_changed {
+                self.history_page = 0;
+                self.history_expanded = None;
+                self.history_hover = None;
                 self.prune_filters();
                 self.load_detail_page(0, context);
+            }
+            self.rebuild_history_cache();
+            self.history_trend.inv.invalidate();
+            if self.page == Page::History {
+                self.bump_deck_motion(0);
             }
         } else {
             // Nothing loaded yet, or the cube can't answer this window exactly
             // (a custom edge off the day boundary): the SQL path, in the
-            // background. Fast reload without rescanning all files on disk!
+            // background. Queue if a load is already running instead of racing.
             diag!("[view] cube declined — fast reload without disk scan");
             self.views_stale = true;
-            self.scanning = false;
-            self.reload_views(context);
+            if self.scanning {
+                self.pending_reload = true;
+            } else {
+                self.reload_views(context);
+            }
         }
+    }
+
+    fn rebuild_history_cache(&mut self) {
+        if let Some(s) = self.snap.as_ref() {
+            self.history_cache.rebuild(
+                &s.history,
+                self.history_dim,
+                self.history_sort,
+                &self.history_query,
+            );
+            self.history_cache.sync_trend(
+                &s.history,
+                self.history_dim,
+                self.history_sel.as_deref(),
+            );
+        } else {
+            self.history_cache.clear();
+        }
+    }
+
+    fn sync_history_trend(&mut self) {
+        if let Some(s) = self.snap.as_ref() {
+            self.history_cache.sync_trend(
+                &s.history,
+                self.history_dim,
+                self.history_sel.as_deref(),
+            );
+        }
+    }
+
+    fn bump_deck_motion(&mut self, dir: i8) {
+        self.history_deck_motion = (self.history_deck_motion.0.wrapping_add(1).max(1), dir);
+    }
+
+    fn bump_detail_motion(&mut self) {
+        self.history_detail_motion = self.history_detail_motion.wrapping_add(1).max(1);
     }
 
     /// Tool names / models can vanish from the ledger (pruned data) or fall

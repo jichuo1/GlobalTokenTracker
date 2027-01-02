@@ -180,6 +180,66 @@ impl LayerHost {
     pub fn snap_home(&self) {
         self.slide_x(&[(1.0, 0.0)], Duration::from_millis(1));
     }
+
+    /// Run an organic GPU-composited spring entrance toward rest `(0, 0)` and
+    /// full opacity `1.0`.
+    ///
+    /// **Layout contract**: call only on a `LayerHost` `Grid` that is the sole
+    /// child of a dedicated wrapper `Border`/`Grid` (so XAML's layout offset
+    /// for both X and Y is identically `0.0`). Always lands on `(0, 0)` and
+    /// `1.0`, so rapid interruptions never drift or leave a visual invisible.
+    pub fn animate_enter(
+        &self,
+        dx: f64,
+        dy: f64,
+        from_opacity: f32,
+        duration: Duration,
+        zeta: f64,
+        omega: f64,
+    ) -> bool {
+        if !enabled() || !crate::edge_route::system_animations_enabled() {
+            return false;
+        }
+        let Some(v) = self.visual() else {
+            return false;
+        };
+        let dur_s = duration.as_secs_f64().max(0.04);
+        guarded(|| {
+            let comp = v.compositor();
+            let linear = comp.create_linear_easing_function();
+            if dx.abs() > 0.01 {
+                let anim = comp.create_scalar_key_frame_animation();
+                for &(p, x) in &spring_frames_over(dx, 0.0, zeta, omega, dur_s, 0.0) {
+                    anim.insert_key_frame_with_easing(p, x, &linear);
+                }
+                anim.set_duration(duration);
+                v.start_animation("Offset.X", &anim);
+            }
+            if dy.abs() > 0.01 {
+                let anim = comp.create_scalar_key_frame_animation();
+                for &(p, y) in &spring_frames_over(dy, 0.0, zeta, omega, dur_s, 0.0) {
+                    anim.insert_key_frame_with_easing(p, y, &linear);
+                }
+                anim.set_duration(duration);
+                v.start_animation("Offset.Y", &anim);
+            }
+            let op0 = from_opacity.clamp(0.0, 1.0);
+            if op0 < 0.999 {
+                let ease = comp.create_cubic_bezier_easing_function(
+                    windows_composition::Vector2::new(0.16, 1.0),
+                    windows_composition::Vector2::new(0.30, 1.0),
+                );
+                let anim = comp.create_scalar_key_frame_animation();
+                anim.insert_key_frame(0.0, op0);
+                anim.insert_key_frame_with_easing(1.0, 1.0, &ease);
+                let fade_ms = ((duration.as_millis() as f64) * 0.85).round().max(40.0) as u64;
+                anim.set_duration(Duration::from_millis(fade_ms));
+                v.start_animation("Opacity", &anim);
+            }
+            true
+        })
+        .unwrap_or(false)
+    }
 }
 
 // ---------------------------------------------------------------- flight
@@ -242,14 +302,20 @@ pub fn spring(t: f64, x0: f64, zeta: f64, omega: f64) -> f64 {
     x0 * (-zeta * omega * t).exp() * ((wd * t).cos() + (zeta * omega / wd) * (wd * t).sin())
 }
 
-/// Pre-sample a spring `from → to` into compositor key frames
-/// `(progress, x)` over [`FLIGHT_S`]: hold `from` for `delay`, then run the
-/// spring. Between samples the compositor interpolates linearly (12ms apart
-/// — well below what the eye resolves). The last sample lands exactly on
-/// `to`, so the animation ends where layout rests: no snap when it hands back.
-pub fn frames(from: f64, to: f64, zeta: f64, omega: f64, delay: f64) -> Vec<(f32, f32)> {
+/// Pre-sample a spring `from → to` into compositor key frames `(progress, x)`
+/// over `duration_s`: hold `from` for `delay`, then run the spring. Between
+/// samples the compositor interpolates linearly; the last sample lands
+/// exactly on `to`, so the animation ends where layout rests with zero snap.
+pub fn spring_frames_over(
+    from: f64,
+    to: f64,
+    zeta: f64,
+    omega: f64,
+    duration_s: f64,
+    delay: f64,
+) -> Vec<(f32, f32)> {
     const SAMPLES: usize = 48;
-    let span = (FLIGHT_S - delay).max(0.05);
+    let span = (duration_s - delay).max(0.05);
     let total = delay + span;
     let mut out = Vec::with_capacity(SAMPLES + 2);
     out.push((0.0, from as f32));
@@ -266,6 +332,12 @@ pub fn frames(from: f64, to: f64, zeta: f64, omega: f64, delay: f64) -> Vec<(f32
         out.push((((delay + t) / total) as f32, x as f32));
     }
     out
+}
+
+/// Pre-sample a spring `from → to` into compositor key frames
+/// `(progress, x)` over [`FLIGHT_S`].
+pub fn frames(from: f64, to: f64, zeta: f64, omega: f64, delay: f64) -> Vec<(f32, f32)> {
+    spring_frames_over(from, to, zeta, omega, FLIGHT_S, delay)
 }
 
 /// Page layer travel: critically damped so the two pages stay exactly one
@@ -359,5 +431,14 @@ mod tests {
     fn slide_push_spacing_and_damping() {
         push_keeps_the_pages_exactly_one_width_apart();
         critically_damped_layer_never_overshoots();
+        // Custom-duration spring frames (used by history page deck & detail reveals).
+        let f = spring_frames_over(44.0, 0.0, 0.94, 17.5, 0.28, 0.0);
+        assert_eq!(f.first().copied(), Some((0.0, 44.0)));
+        assert_eq!(f.last().copied(), Some((1.0, 0.0)));
+        assert!(f.windows(2).all(|w| w[0].0 < w[1].0));
+        let rev = spring_frames_over(-44.0, 0.0, 1.0, 18.0, 0.28, 0.0);
+        assert_eq!(rev.first().copied(), Some((0.0, -44.0)));
+        assert_eq!(rev.last().copied(), Some((1.0, 0.0)));
+        assert!(rev.iter().all(|&(_, x)| (-44.0..=0.0).contains(&x)));
     }
 }
